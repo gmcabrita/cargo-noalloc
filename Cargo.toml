@@ -1,0 +1,9 @@
+[package]
+name = "cargo-noalloc"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+object = { version = "0.41.1", default-features = false, features = ["read_core", "archive", "macho", "elf", "coff", "std"] }
+rustc-demangle = "0.1.28"
+serde_json = "1.0.157"

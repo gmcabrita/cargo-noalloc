@@ -1,0 +1,8 @@
+# Functions outside your workspace that cargo noalloc takes to allocate
+# nothing, though their code shows a way to the allocator, as
+# kind: function. A trailing * matches any name that starts with the rest.
+
+# On macOS and the BSDs, std boxes the pthread mutex, condition variable,
+# and reader-writer lock behind a Mutex, Condvar, or RwLock the first time
+# it is used, and keeps it for the lock's life.
+amortized: <std::sys::sync::once_box::OnceBox<*
