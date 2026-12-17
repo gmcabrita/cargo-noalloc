@@ -9,10 +9,12 @@
 //! - `measured`: a test that calls it counts no allocation.
 //! - `debug` or `profiling`: it allocates only on a path that runs to debug
 //!   or profile.
+//! - `error`: it allocates only to build an error, which ends the request.
+//!   The check cannot see whether a caller drops the error and goes on.
 
 use std::path::PathBuf;
 
-const KINDS: &[&str] = &["amortized", "measured", "debug", "profiling"];
+const KINDS: &[&str] = &["amortized", "measured", "debug", "profiling", "error"];
 
 #[derive(Debug, Default)]
 pub struct Allowlist {

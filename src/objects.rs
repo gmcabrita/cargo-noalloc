@@ -24,6 +24,9 @@ pub struct Node {
     /// Visible to other object files; a local node is reachable only
     /// through references in its own object file.
     pub global: bool,
+    /// Other global names for the same code, such as `<usize as
+    /// Display>::fmt` for `<u64 as Display>::fmt` on a 64-bit target.
+    pub aliases: Vec<String>,
     pub refs: Vec<Ref>,
 }
 
@@ -87,9 +90,14 @@ impl ObjectCode {
             // Symbols at the same place are one node: keep the first, but
             // let a global name replace an assembler-local label.
             if let Some(&(_, id)) = entries.iter().find(|(a, _)| *a == offset) {
-                if sym.is_global() && !self.nodes[id].global {
-                    self.nodes[id].name = normalize(name);
-                    self.nodes[id].global = true;
+                let node = &mut self.nodes[id];
+                if sym.is_global() {
+                    if node.global {
+                        node.aliases.push(normalize(name));
+                    } else {
+                        node.name = normalize(name);
+                        node.global = true;
+                    }
                 }
                 by_symbol.insert(sym.index(), id);
                 continue;
@@ -98,6 +106,7 @@ impl ObjectCode {
             self.nodes.push(Node {
                 name: normalize(name),
                 global: sym.is_global(),
+                aliases: Vec::new(),
                 refs: Vec::new(),
             });
             entries.push((offset, id));
@@ -107,8 +116,7 @@ impl ObjectCode {
             entries.sort();
         }
 
-        let section_nodes: HashMap<SectionIndex, usize> = HashMap::new();
-        let mut section_nodes = section_nodes;
+        let mut section_nodes: HashMap<SectionIndex, usize> = HashMap::new();
         let mut node_at = |nodes: &mut Vec<Node>, section: SectionIndex, offset: u64| -> usize {
             if let Some(entries) = by_section.get(&section) {
                 let i = entries.partition_point(|(a, _)| *a <= offset);
@@ -123,6 +131,7 @@ impl ObjectCode {
                 nodes.push(Node {
                     name: format!("<section {}>", section.0),
                     global: false,
+                    aliases: Vec::new(),
                     refs: Vec::new(),
                 });
                 nodes.len() - 1

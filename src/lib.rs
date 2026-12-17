@@ -403,9 +403,7 @@ fn local_files(program: &Program, local_file: &dyn Fn(&str) -> bool) -> Vec<Stri
         }
         for site in &node.sites {
             for f in site.frames.iter() {
-                if !seen.contains(&f.file) {
-                    seen.insert(f.file.clone());
-                }
+                seen.insert(f.file.clone());
             }
         }
     }

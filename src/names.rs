@@ -48,10 +48,10 @@ pub fn is_inert_shim(display: &str) -> bool {
     )
 }
 
-/// Functions that never return because they start a panic or abort. Code
-/// that only runs on the way to one of these is not checked: a panic ends
-/// the request whatever it allocates. These are the ones the standard
-/// library's compiled code calls, where no `noreturn` attribute is visible.
+/// Functions of the standard library that never return because they start
+/// a panic or abort. Code that only runs on the way to one is not checked:
+/// a panic ends the request whatever it allocates. Precompiled code has no
+/// `noreturn` attribute to show this, so it goes by name.
 pub fn is_divergent(display: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "core::panicking::",
@@ -62,7 +62,6 @@ pub fn is_divergent(display: &str) -> bool {
         "std::panic::resume_unwind",
         "std::process::abort",
         "std::process::exit",
-        "std::rt::",
         "std::sys::abort_internal",
         "alloc::alloc::handle_alloc_error",
         "alloc::raw_vec::handle_error",

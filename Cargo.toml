@@ -2,6 +2,10 @@
 name = "cargo-noalloc"
 version = "0.1.0"
 edition = "2024"
+description = "Checks that the code reachable from marked functions cannot allocate on the heap"
+readme = "README.md"
+keywords = ["allocation", "heap", "cargo-subcommand", "static-analysis"]
+categories = ["development-tools::cargo-plugins"]
 
 [dependencies]
 object = { version = "0.41.1", default-features = false, features = ["read_core", "archive", "macho", "elf", "coff", "std"] }

@@ -89,7 +89,7 @@ pub fn exempted(v: &mut Vec<u64>) {
 pub fn writes_to_slice(buf: &mut [u8], n: u64) -> usize {
     let mut cursor = &mut buf[..];
     let before = cursor.len();
-    let _ = write!(cursor, "{n}");
+    let _ = write!(cursor, "{n} {}", n as usize);
     before - cursor.len()
 }
 

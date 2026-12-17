@@ -326,3 +326,262 @@ fn explain(p: &Program, why: &[Option<Why>], start: NodeId) -> Vec<String> {
     }
     path
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::ObjectCode;
+    use crate::{ir, program};
+
+    /// Metadata shared by the test modules: a workspace file `/ws/lib.rs`
+    /// with functions `root` (line 1), `helper` (line 10), and a closure
+    /// (line 20), and a library file with `Vec::push` (line 100).
+    const META: &str = r#"
+!1 = !DIFile(filename: "lib.rs", directory: "/ws")
+!2 = !DIFile(filename: "/rust/alloc/vec.rs", directory: "")
+!10 = distinct !DISubprogram(name: "root", linkageName: "_ZN2ws4root17h0000000000000000E", file: !1, line: 1, unit: !9)
+!11 = distinct !DISubprogram(name: "helper", linkageName: "_ZN2ws6helper17h0000000000000000E", file: !1, line: 10, unit: !9)
+!12 = distinct !DISubprogram(name: "push", linkageName: "_ZN5alloc3vec4push17h0000000000000000E", file: !2, line: 100, unit: !9)
+!13 = distinct !DISubprogram(name: "{closure#0}", linkageName: "_ZN2ws4root28_$u7b$$u7b$closure$u7d$$u7d$17h0000000000000000E", file: !1, line: 20, unit: !9)
+!14 = distinct !DISubprogram(name: "fold", linkageName: "_ZN4core4iter4fold17h0000000000000000E", file: !2, line: 200, unit: !9)
+!20 = !DILocation(line: 2, scope: !10)
+!21 = !DILocation(line: 3, scope: !10)
+!22 = !DILocation(line: 4, scope: !10)
+!23 = !DILocation(line: 101, scope: !12, inlinedAt: !21)
+!24 = !DILocation(line: 11, scope: !11)
+!25 = !DILocation(line: 21, scope: !13, inlinedAt: !26)
+!26 = !DILocation(line: 201, scope: !14)
+"#;
+
+    const DECLARATIONS: &str = r#"
+declare void @_ZN5alloc7raw_vec8grow_one17h0000000000000000E(ptr)
+declare ptr @__rust_alloc(i64, i64)
+declare void @_ZN4core9panicking5panic17h0000000000000000E() #1
+declare void @_ZN4core3fmt5write17h0000000000000000E(ptr, ptr)
+attributes #1 = { noreturn }
+"#;
+
+    /// `grow_one` reaches the allocator; `fmt::write` does not.
+    const LIBRARY: &str = r#"
+define void @_ZN5alloc7raw_vec8grow_one17h0000000000000000E(ptr %v) {
+start:
+  %p = call ptr @__rust_alloc(i64 8, i64 8)
+  ret void
+}
+
+define void @_ZN4core3fmt5write17h0000000000000000E(ptr %w, ptr %vt) {
+start:
+  ret void
+}
+"#;
+
+    struct Checked {
+        findings: Vec<String>,
+        exemptions: Vec<String>,
+        allowed: Vec<String>,
+    }
+
+    fn check_ir(body: &str, exempt: &[u32], allow: &[&str]) -> Checked {
+        let text = format!("{body}\n{LIBRARY}\n{DECLARATIONS}\n{META}");
+        let module = ir::parse(&text);
+        let program = program::link(vec![module], ObjectCode::default());
+        let roots = program.functions_at("/ws/lib.rs", 1);
+        assert!(!roots.is_empty(), "no root in the test IR");
+        let exempt: HashSet<(String, u32)> = exempt
+            .iter()
+            .map(|&l| ("/ws/lib.rs".to_string(), l))
+            .collect();
+        let local_file = |f: &str| f.starts_with("/ws/");
+        let allowed = |name: &str| allow.contains(&name);
+        let outcome = check(&Input {
+            program: &program,
+            roots: &roots,
+            local_file: &local_file,
+            exempt: &exempt,
+            allowed: &allowed,
+        });
+        let show = |rs: &BTreeSet<Reason>| {
+            rs.iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        Checked {
+            findings: outcome
+                .findings
+                .iter()
+                .map(|f| format!("{}: {}: {}", f.line, f.function, show(&f.reasons)))
+                .collect(),
+            exemptions: outcome
+                .exemptions
+                .iter()
+                .map(|((_, l), rs)| format!("{l}: {}", show(rs)))
+                .collect(),
+            allowed: outcome.allowed_used.into_iter().collect(),
+        }
+    }
+
+    const ROOT_CALLS_INLINED_PUSH: &str = r#"
+define void @_ZN2ws4root17h0000000000000000E(ptr %v) !dbg !10 {
+start:
+  call void @_ZN5alloc7raw_vec8grow_one17h0000000000000000E(ptr %v), !dbg !23
+  ret void, !dbg !22
+}
+"#;
+
+    #[test]
+    fn reports_an_inlined_library_call_on_the_workspace_line() {
+        let c = check_ir(ROOT_CALLS_INLINED_PUSH, &[], &[]);
+        assert_eq!(c.findings, vec!["3: ws::root: calls alloc::vec::push"]);
+    }
+
+    #[test]
+    fn allows_a_function_inlined_into_the_line() {
+        let c = check_ir(ROOT_CALLS_INLINED_PUSH, &[], &["alloc::vec::push"]);
+        assert_eq!(c.findings, Vec::<String>::new());
+        assert_eq!(c.allowed, vec!["alloc::vec::push"]);
+    }
+
+    #[test]
+    fn allows_a_called_function() {
+        let c = check_ir(ROOT_CALLS_INLINED_PUSH, &[], &["alloc::raw_vec::grow_one"]);
+        assert_eq!(c.findings, Vec::<String>::new());
+        assert_eq!(c.allowed, vec!["alloc::raw_vec::grow_one"]);
+    }
+
+    #[test]
+    fn skips_code_that_only_leads_to_a_panic() {
+        let c = check_ir(
+            r#"
+define void @_ZN2ws4root17h0000000000000000E(ptr %v, i1 %bad) !dbg !10 {
+start:
+  br i1 %bad, label %fail, label %ok, !dbg !20
+fail:
+  call void @_ZN5alloc7raw_vec8grow_one17h0000000000000000E(ptr %v), !dbg !21
+  call void @_ZN4core9panicking5panic17h0000000000000000E(), !dbg !21
+  unreachable
+ok:
+  ret void, !dbg !22
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(c.findings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn checks_a_workspace_callee_on_its_own_lines() {
+        let c = check_ir(
+            r#"
+define void @_ZN2ws4root17h0000000000000000E(ptr %v) !dbg !10 {
+start:
+  call void @_ZN2ws6helper17h0000000000000000E(ptr %v), !dbg !20
+  ret void, !dbg !22
+}
+
+define internal void @_ZN2ws6helper17h0000000000000000E(ptr %v) !dbg !11 {
+start:
+  %p = call ptr @__rust_alloc(i64 8, i64 8), !dbg !24
+  ret void
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(c.findings, vec!["11: ws::helper: allocates"]);
+    }
+
+    #[test]
+    fn an_exemption_covers_its_line_and_what_the_line_calls() {
+        let c = check_ir(
+            r#"
+define void @_ZN2ws4root17h0000000000000000E(ptr %v) !dbg !10 {
+start:
+  call void @_ZN2ws6helper17h0000000000000000E(ptr %v), !dbg !20
+  call void @_ZN5alloc7raw_vec8grow_one17h0000000000000000E(ptr %v), !dbg !23
+  ret void, !dbg !22
+}
+
+define internal void @_ZN2ws6helper17h0000000000000000E(ptr %v) !dbg !11 {
+start:
+  %p = call ptr @__rust_alloc(i64 8, i64 8), !dbg !24
+  ret void
+}
+"#,
+            &[2, 3, 4],
+            &[],
+        );
+        assert_eq!(c.findings, Vec::<String>::new());
+        assert_eq!(
+            c.exemptions,
+            vec![
+                "2: calls ws::helper, which is not checked",
+                "3: calls alloc::vec::push",
+                "4: "
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_a_call_through_a_pointer() {
+        let c = check_ir(
+            r#"
+define void @_ZN2ws4root17h0000000000000000E(ptr %f) !dbg !10 {
+start:
+  call void %f(), !dbg !20
+  ret void, !dbg !22
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(c.findings, vec!["2: ws::root: call with no known callee"]);
+    }
+
+    #[test]
+    fn follows_a_vtable_the_line_passes() {
+        let c = check_ir(
+            r#"
+@vtable.0 = private constant <{ ptr }> <{ ptr @_ZN5alloc7raw_vec8grow_one17h0000000000000000E }>
+
+define void @_ZN2ws4root17h0000000000000000E(ptr %w) !dbg !10 {
+start:
+  call void @_ZN4core3fmt5write17h0000000000000000E(ptr %w, ptr @vtable.0), !dbg !20
+  ret void, !dbg !22
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            c.findings,
+            vec!["2: ws::root: passes alloc::raw_vec::grow_one, which allocates"]
+        );
+    }
+
+    #[test]
+    fn reports_workspace_code_inlined_into_library_code_on_its_own_line() {
+        let c = check_ir(
+            r#"
+define void @_ZN2ws4root17h0000000000000000E(ptr %v) !dbg !10 {
+start:
+  call void @_ZN4core4iter4fold17h0000000000000000E(ptr %v), !dbg !20
+  ret void, !dbg !22
+}
+
+define internal void @_ZN4core4iter4fold17h0000000000000000E(ptr %v) !dbg !14 {
+start:
+  call void @_ZN5alloc7raw_vec8grow_one17h0000000000000000E(ptr %v), !dbg !25
+  ret void, !dbg !26
+}
+"#,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            c.findings,
+            vec!["21: ws::root::{{closure}}: calls alloc::raw_vec::grow_one"]
+        );
+    }
+}

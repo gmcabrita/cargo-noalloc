@@ -109,6 +109,9 @@ pub fn link(modules: Vec<ir::Module>, compiled: ObjectCode) -> Program {
         } else {
             p.add(&node.name, Kind::Compiled)
         };
+        for alias in &node.aliases {
+            globals.entry(alias.clone()).or_insert(id);
+        }
         compiled_ids.push(id);
     }
 
@@ -203,8 +206,9 @@ pub fn link(modules: Vec<ir::Module>, compiled: ObjectCode) -> Program {
             p.nodes[id].noreturn = true;
         }
     }
+    // Code with IR says whether it returns; precompiled code does not.
     for node in &mut p.nodes {
-        if names::is_divergent(&node.name) {
+        if matches!(node.kind, Kind::Compiled | Kind::Missing) && names::is_divergent(&node.name) {
             node.noreturn = true;
         }
     }
