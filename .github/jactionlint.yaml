@@ -1,0 +1,5 @@
+rules:
+  unpinned-uses: error
+  shellcheck: warn
+  dependabot-cooldown:
+    days: 1

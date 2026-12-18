@@ -10,10 +10,11 @@ tree of each one, through your dependencies and the standard library,
 down to the allocator.
 
 ```
-cargo install --path .
+cargo install --locked --path .
 ```
 
-It runs on stable Rust.
+It builds with Rust 1.88 or later and runs on stable Rust. CI runs its
+tests on Linux (x86-64 and arm64), macOS, and Windows.
 
 Mark a function with `// noalloc:root` and run `cargo noalloc` in its
 workspace:
@@ -160,7 +161,12 @@ cargo noalloc [options] [-- <cargo build args>]
                           on listed ones that are gone
   --start                 Write the baseline from what is found now
   --prune                 Delete the baseline lines that no longer allocate
+  -h, --help              Print the help
+  -V, --version           Print the version
 ```
+
+File paths in the output and in baselines are relative to the workspace
+root and use `/` on every platform.
 
 ## Caveats
 
@@ -212,6 +218,15 @@ The Go version allows a branch that finds a field nil and sets it. This port
 reports lazy initialization, such as a `OnceLock` filled on first use,
 unless you exempt or allowlist it.
 
+### Names follow the toolchain
+
+Function names in the output, in allowlists, and in baselines are those of
+the toolchain's symbols. A standard library built with legacy symbol
+mangling names generic functions without their type arguments, such as
+`alloc::vec::Vec<T,A>::push` for `<alloc::vec::Vec<u64>>::push`. And the
+standard library's internals change between releases. So check allowlists
+and baselines again when you change toolchains.
+
 ## Differences from the Go version
 
 This port ships the checker. It does not include the Go version's
@@ -233,3 +248,7 @@ features have no counterpart here:
   `-line-only`.
 - The cross-check against compiled code. Reading the IR is already a check
   of the compiled code.
+
+## License
+
+BSD 3-Clause. See [LICENSE](LICENSE).

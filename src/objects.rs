@@ -9,8 +9,8 @@ use std::path::Path;
 
 use object::read::archive::ArchiveFile;
 use object::{
-    BinaryFormat, Object, ObjectSection, ObjectSymbol, RelocationTarget, SectionIndex, SectionKind,
-    SymbolKind,
+    BinaryFormat, Object, ObjectSection, ObjectSymbol, Relocation, RelocationTarget, SectionIndex,
+    SectionKind, SymbolIndex, SymbolKind,
 };
 
 #[derive(Debug, Default)]
@@ -59,29 +59,35 @@ impl ObjectCode {
     pub fn add_object(&mut self, bytes: &[u8]) -> Result<(), String> {
         let file = object::File::parse(bytes).map_err(|e| e.to_string())?;
         let macho = file.format() == BinaryFormat::MachO;
-        let normalize = |name: &str| -> String {
-            match name.strip_prefix('_') {
-                Some(n) if macho => n.to_string(),
-                _ => name.to_string(),
+        let mut places = self.add_symbols(&file, macho);
+        for section in file.sections().filter(scanned) {
+            let index = section.index();
+            for (offset, reloc) in section.relocations() {
+                let from = places.node_at(&mut self.nodes, index, offset);
+                let Some(to) = places.target(&mut self.nodes, &file, &reloc, macho) else {
+                    continue;
+                };
+                if to != Ref::Node(from) && !self.nodes[from].refs.contains(&to) {
+                    self.nodes[from].refs.push(to);
+                }
             }
-        };
+        }
+        Ok(())
+    }
 
-        // Each section's defined symbols by address. A symbol covers its
-        // section up to the next one; Mach-O records no sizes.
-        let mut by_section: HashMap<SectionIndex, Vec<(u64, usize)>> = HashMap::new();
-        let mut by_symbol: HashMap<object::SymbolIndex, usize> = HashMap::new();
+    /// Adds a node for each place in the object file that symbols name.
+    fn add_symbols(&mut self, file: &object::File, macho: bool) -> Places {
+        let mut places = Places::default();
         for sym in file.symbols() {
             let Some(section) = sym.section_index() else {
                 continue;
             };
-            if !sym.is_definition() && sym.kind() != SymbolKind::Section {
-                continue;
-            }
-            if sym.kind() == SymbolKind::Section {
+            if !sym.is_definition() || sym.kind() == SymbolKind::Section {
                 continue;
             }
             let Ok(name) = sym.name() else { continue };
-            let entries = by_section.entry(section).or_default();
+            let name = normalize(name, macho);
+            let entries = places.by_section.entry(section).or_default();
             let offset = sym.address()
                 - file
                     .section_by_index(section)
@@ -93,108 +99,116 @@ impl ObjectCode {
                 let node = &mut self.nodes[id];
                 if sym.is_global() {
                     if node.global {
-                        node.aliases.push(normalize(name));
+                        node.aliases.push(name);
                     } else {
-                        node.name = normalize(name);
+                        node.name = name;
                         node.global = true;
                     }
                 }
-                by_symbol.insert(sym.index(), id);
+                places.by_symbol.insert(sym.index(), id);
                 continue;
             }
             let id = self.nodes.len();
             self.nodes.push(Node {
-                name: normalize(name),
+                name,
                 global: sym.is_global(),
                 aliases: Vec::new(),
                 refs: Vec::new(),
             });
             entries.push((offset, id));
-            by_symbol.insert(sym.index(), id);
+            places.by_symbol.insert(sym.index(), id);
         }
-        for entries in by_section.values_mut() {
-            entries.sort();
+        for entries in places.by_section.values_mut() {
+            entries.sort_unstable();
         }
+        places
+    }
+}
 
-        let mut section_nodes: HashMap<SectionIndex, usize> = HashMap::new();
-        let mut node_at = |nodes: &mut Vec<Node>, section: SectionIndex, offset: u64| -> usize {
-            if let Some(entries) = by_section.get(&section) {
-                let i = entries.partition_point(|(a, _)| *a <= offset);
-                if i > 0 {
-                    return entries[i - 1].1;
-                }
-                if let Some(&(_, id)) = entries.first() {
-                    return id;
-                }
+/// The nodes of one object file, by symbol and by place.
+#[derive(Default)]
+struct Places {
+    /// Each section's defined symbols by offset. A symbol covers its
+    /// section up to the next one; Mach-O records no sizes.
+    by_section: HashMap<SectionIndex, Vec<(u64, usize)>>,
+    by_symbol: HashMap<SymbolIndex, usize>,
+    /// Nodes for sections no symbol names.
+    unnamed: HashMap<SectionIndex, usize>,
+}
+
+impl Places {
+    /// The node covering an offset in a section.
+    fn node_at(&mut self, nodes: &mut Vec<Node>, section: SectionIndex, offset: u64) -> usize {
+        if let Some(entries) = self.by_section.get(&section) {
+            let i = entries.partition_point(|(a, _)| *a <= offset);
+            if let Some(&(_, id)) = entries.get(i.saturating_sub(1)) {
+                return id;
             }
-            *section_nodes.entry(section).or_insert_with(|| {
-                nodes.push(Node {
-                    name: format!("<section {}>", section.0),
-                    global: false,
-                    aliases: Vec::new(),
-                    refs: Vec::new(),
-                });
-                nodes.len() - 1
-            })
+        }
+        *self.unnamed.entry(section).or_insert_with(|| {
+            nodes.push(Node {
+                name: format!("<section {}>", section.0),
+                global: false,
+                aliases: Vec::new(),
+                refs: Vec::new(),
+            });
+            nodes.len() - 1
+        })
+    }
+
+    /// What a relocation points to, if it is code or data.
+    fn target(
+        &mut self,
+        nodes: &mut Vec<Node>,
+        file: &object::File,
+        reloc: &Relocation,
+        macho: bool,
+    ) -> Option<Ref> {
+        // A negative addend points before its section; take its start.
+        let offset = u64::try_from(reloc.addend()).unwrap_or(0);
+        let si = match reloc.target() {
+            RelocationTarget::Symbol(si) => si,
+            RelocationTarget::Section(target) => {
+                return Some(Ref::Node(self.node_at(nodes, target, offset)));
+            }
+            RelocationTarget::Absolute | _ => return None,
         };
-
-        for section in file.sections() {
-            if !scanned(&section) {
-                continue;
-            }
-            let index = section.index();
-            for (offset, reloc) in section.relocations() {
-                let from = node_at(&mut self.nodes, index, offset);
-                let to = match reloc.target() {
-                    RelocationTarget::Symbol(si) => {
-                        let Ok(sym) = file.symbol_by_index(si) else {
-                            continue;
-                        };
-                        if let Some(&id) = by_symbol.get(&si) {
-                            Ref::Node(id)
-                        } else if sym.kind() == SymbolKind::Section {
-                            let Some(target) = sym.section_index() else {
-                                continue;
-                            };
-                            Ref::Node(node_at(
-                                &mut self.nodes,
-                                target,
-                                reloc.addend().max(0) as u64,
-                            ))
-                        } else if sym.is_undefined() {
-                            match sym.name() {
-                                Ok(name) if !name.is_empty() => Ref::Name(normalize(name)),
-                                _ => continue,
-                            }
-                        } else {
-                            continue;
-                        }
-                    }
-                    RelocationTarget::Section(target) => Ref::Node(node_at(
-                        &mut self.nodes,
-                        target,
-                        reloc.addend().max(0) as u64,
-                    )),
-                    _ => continue,
-                };
-                if to != Ref::Node(from) && !self.nodes[from].refs.contains(&to) {
-                    self.nodes[from].refs.push(to);
-                }
-            }
+        if let Some(&id) = self.by_symbol.get(&si) {
+            return Some(Ref::Node(id));
         }
-        Ok(())
+        let sym = file.symbol_by_index(si).ok()?;
+        if sym.kind() == SymbolKind::Section {
+            let target = sym.section_index()?;
+            return Some(Ref::Node(self.node_at(nodes, target, offset)));
+        }
+        if !sym.is_undefined() {
+            return None;
+        }
+        let name = sym.name().ok().filter(|n| !n.is_empty())?;
+        Some(Ref::Name(normalize(name, macho)))
+    }
+}
+
+/// A symbol's name as the IR names it: Mach-O adds a leading `_`.
+fn normalize(name: &str, macho: bool) -> String {
+    match name.strip_prefix('_') {
+        Some(n) if macho => n.to_string(),
+        _ => name.to_string(),
     }
 }
 
 fn scanned(section: &object::Section) -> bool {
-    match section.kind() {
+    let code_or_data = matches!(
+        section.kind(),
         SectionKind::Text
-        | SectionKind::Data
-        | SectionKind::ReadOnlyData
-        | SectionKind::ReadOnlyDataWithRel
-        | SectionKind::ReadOnlyString
-        | SectionKind::Tls => {}
-        _ => return false,
+            | SectionKind::Data
+            | SectionKind::ReadOnlyData
+            | SectionKind::ReadOnlyDataWithRel
+            | SectionKind::ReadOnlyString
+            | SectionKind::Tls
+    );
+    if !code_or_data {
+        return false;
     }
     let name = section.name().unwrap_or("");
     !(name.contains("eh_frame")

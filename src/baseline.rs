@@ -103,6 +103,17 @@ pub fn compare<T>(baseline: &[Entry], current: Vec<(Entry, T)>) -> Diff<T> {
     Diff { new, stale }
 }
 
+/// The baseline with each of `stale` taken out once.
+pub fn without(baseline: &[Entry], stale: &[Entry]) -> Vec<Entry> {
+    let mut kept = baseline.to_vec();
+    for e in stale {
+        if let Some(i) = kept.iter().position(|k| k == e) {
+            kept.remove(i);
+        }
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +145,15 @@ mod tests {
         let diff = compare(&baseline, current);
         assert_eq!(diff.new, vec![3, 4]);
         assert_eq!(diff.stale, vec![entry("gone();")]);
+    }
+
+    #[test]
+    fn prunes_one_copy_per_stale_entry() {
+        let baseline = vec![entry("a();"), entry("a();"), entry("b();")];
+        assert_eq!(
+            without(&baseline, &[entry("a();"), entry("b();")]),
+            vec![entry("a();")]
+        );
     }
 
     #[test]

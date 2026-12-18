@@ -23,6 +23,7 @@ pub struct Workspace {
     pub target_dir: PathBuf,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Options {
     pub manifest_path: Option<PathBuf>,
     pub profile: String,
@@ -71,17 +72,45 @@ pub fn workspace(options: &Options) -> Result<Workspace, String> {
 
 pub fn build(options: &Options, ws: &Workspace) -> Result<Output, String> {
     let target_dir = ws.target_dir.join("noalloc");
+    let out = build_command(options, &target_dir)?
+        .output()
+        .map_err(|e| format!("running cargo build: {e}"))?;
+    if !out.status.success() {
+        return Err("cargo build failed".into());
+    }
+
+    let mut ir_files = Vec::new();
+    let mut executables = Vec::new();
+    for artifact in out.stdout.split(|&b| b == b'\n').filter_map(artifact) {
+        match artifact {
+            Artifact::Library { stem } => ir_files.extend(ir_files_for(&stem)),
+            Artifact::Executable { crate_name, path } => executables.push((crate_name, path)),
+        }
+    }
+    if !executables.is_empty() {
+        let index = ir_index(&target_dir);
+        for (crate_name, exe) in executables {
+            if let Some(stem) = executable_stem(&index, &crate_name, &exe) {
+                ir_files.extend(ir_files_for(&stem));
+            }
+        }
+    }
+    ir_files.sort();
+    ir_files.dedup();
+    Ok(Output { ir_files })
+}
+
+fn build_command(options: &Options, target_dir: &Path) -> Result<Command, String> {
     let profile_env = options.profile.to_uppercase().replace('-', "_");
     let exe =
         std::env::current_exe().map_err(|e| format!("finding cargo-noalloc's executable: {e}"))?;
-
     let mut cmd = Command::new(cargo());
     cmd.arg("build")
         .arg("--message-format=json-render-diagnostics")
         .arg("--profile")
         .arg(&options.profile)
         .arg("--target-dir")
-        .arg(&target_dir);
+        .arg(target_dir);
     if let Some(m) = &options.manifest_path {
         cmd.arg("--manifest-path").arg(m);
     }
@@ -100,65 +129,45 @@ pub fn build(options: &Options, ws: &Workspace) -> Result<Output, String> {
         .env(format!("CARGO_PROFILE_{profile_env}_LTO"), "false")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    let out = cmd
-        .output()
-        .map_err(|e| format!("running cargo build: {e}"))?;
-    if !out.status.success() {
-        return Err("cargo build failed".into());
-    }
+    Ok(cmd)
+}
 
-    let mut ir_files = Vec::new();
-    let mut executables = Vec::new();
-    for line in out.stdout.split(|&b| b == b'\n') {
-        let Ok(msg) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        if msg["reason"] != "compiler-artifact" {
-            continue;
-        }
-        let kinds: Vec<&str> = msg["target"]["kind"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        if kinds
-            .iter()
-            .any(|k| *k == "custom-build" || *k == "proc-macro")
-        {
-            continue;
-        }
-        let crate_name = msg["target"]["name"]
-            .as_str()
-            .unwrap_or_default()
-            .replace('-', "_");
-        let filenames: Vec<PathBuf> = msg["filenames"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(PathBuf::from)
-            .collect();
-        if let Some(stem) = filenames
-            .iter()
-            .find_map(|f| hashed_library_stem(f, &crate_name))
-        {
-            ir_files.extend(ir_files_for(&stem));
-        } else if let Some(exe) = msg["executable"].as_str() {
-            executables.push((crate_name, PathBuf::from(exe)));
-        }
+/// A compiled crate whose code ends up in the program.
+#[derive(Debug, PartialEq, Eq)]
+enum Artifact {
+    /// A library, by the stem its IR files are named after.
+    Library { stem: PathBuf },
+    /// An executable, whose IR files have to be found by its contents.
+    Executable { crate_name: String, path: PathBuf },
+}
+
+/// Reads one line of cargo's JSON messages.
+fn artifact(line: &[u8]) -> Option<Artifact> {
+    let msg = serde_json::from_slice::<Value>(line).ok()?;
+    if msg["reason"] != "compiler-artifact" {
+        return None;
     }
-    if !executables.is_empty() {
-        let index = ir_index(&target_dir);
-        for (crate_name, exe) in executables {
-            if let Some(stem) = executable_stem(&index, &crate_name, &exe) {
-                ir_files.extend(ir_files_for(&stem));
-            }
-        }
+    let kinds = msg["target"]["kind"].as_array()?;
+    if kinds
+        .iter()
+        .any(|k| k == "custom-build" || k == "proc-macro")
+    {
+        return None;
     }
-    ir_files.sort();
-    ir_files.dedup();
-    Ok(Output { ir_files })
+    let crate_name = msg["target"]["name"].as_str()?.replace('-', "_");
+    let stem = msg["filenames"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find_map(|f| hashed_library_stem(Path::new(f), &crate_name));
+    match stem {
+        Some(stem) => Some(Artifact::Library { stem }),
+        None => Some(Artifact::Executable {
+            crate_name,
+            path: PathBuf::from(msg["executable"].as_str()?),
+        }),
+    }
 }
 
 /// For `.../libname-hash.rmeta` or `.rlib`, the path `.../name-hash`
@@ -322,7 +331,13 @@ pub fn wrap(args: Vec<OsString>) -> i32 {
     cmd.args(args);
     if let Some(stem) = compile_stem(args) {
         for old in ir_files_for(&stem) {
-            let _ = std::fs::remove_file(old);
+            // IR left from an earlier compile would mix with this one's.
+            if let Err(e) = std::fs::remove_file(&old)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cargo-noalloc: removing {}: {e}", old.display());
+                return 2;
+            }
         }
         cmd.arg("--emit=llvm-ir");
     }
@@ -408,6 +423,31 @@ mod tests {
         assert_eq!(compile_stem(&script), None);
         let query: Vec<OsString> = ["-vV"].iter().map(OsString::from).collect();
         assert_eq!(compile_stem(&query), None);
+    }
+
+    #[test]
+    fn reads_cargos_artifact_messages() {
+        let lib = br#"{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"my-crate"},"filenames":["/t/deps/libmy_crate-0a1b.rlib","/t/deps/libmy_crate-0a1b.rmeta"],"executable":null}"#;
+        assert_eq!(
+            artifact(lib),
+            Some(Artifact::Library {
+                stem: PathBuf::from("/t/deps/my_crate-0a1b")
+            })
+        );
+        let bin = br#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"app"},"filenames":["/t/app"],"executable":"/t/app"}"#;
+        assert_eq!(
+            artifact(bin),
+            Some(Artifact::Executable {
+                crate_name: "app".into(),
+                path: PathBuf::from("/t/app")
+            })
+        );
+        let script = br#"{"reason":"compiler-artifact","target":{"kind":["custom-build"],"name":"build-script-build"},"filenames":["/t/build-script-build"],"executable":"/t/build-script-build"}"#;
+        assert_eq!(artifact(script), None);
+        assert_eq!(
+            artifact(br#"{"reason":"build-finished","success":true}"#),
+            None
+        );
     }
 
     #[test]

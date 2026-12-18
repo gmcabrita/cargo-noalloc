@@ -33,7 +33,7 @@ pub fn parse(source: &str) -> Directives {
     let lines: Vec<&str> = source.lines().collect();
     let mut d = Directives::default();
     for (i, line) in lines.iter().enumerate() {
-        let number = i as u32 + 1;
+        let number = line_number(i);
         let Some((code, directive)) = directive(line) else {
             continue;
         };
@@ -52,7 +52,7 @@ pub fn parse(source: &str) -> Directives {
                 }
                 match item_line(&lines, i + 1) {
                     Some(j) if is_fn(lines[j]) => d.roots.push(Root {
-                        line: j as u32 + 1,
+                        line: line_number(j),
                         generic: is_generic(&lines, j),
                     }),
                     _ => d
@@ -69,7 +69,7 @@ pub fn parse(source: &str) -> Directives {
                 }
                 let line = if standalone {
                     match item_line(&lines, i + 1) {
-                        Some(j) => j as u32 + 1,
+                        Some(j) => line_number(j),
                         None => {
                             d.errors.push((
                                 number,
@@ -93,6 +93,11 @@ pub fn parse(source: &str) -> Directives {
         }
     }
     d
+}
+
+/// The 1-based number of the line at `index`.
+fn line_number(index: usize) -> u32 {
+    u32::try_from(index + 1).unwrap_or(u32::MAX)
 }
 
 /// Splits a line into its code and the text of a `// noalloc:` comment.

@@ -92,7 +92,10 @@ pub fn is_divergent(display: &str) -> bool {
         return true;
     }
     let last = display.rsplit("::").next().unwrap_or(display);
-    last.ends_with("_fail") || last.ends_with("_failed") || display.contains("::abort_internal")
+    last.ends_with("_fail")
+        || last.ends_with("_failed")
+        || (last == "fail" && display.starts_with("std::sys::"))
+        || display.contains("::abort_internal")
 }
 
 #[cfg(test)]
@@ -129,7 +132,11 @@ mod tests {
         assert!(is_divergent("core::panicking::panic_fmt"));
         assert!(is_divergent("core::result::unwrap_failed"));
         assert!(is_divergent("core::slice::index::slice_end_index_len_fail"));
+        assert!(is_divergent(
+            "std::sys::pal::unix::sync::mutex::Mutex::lock::fail"
+        ));
         assert!(!is_divergent("core::fmt::write"));
+        assert!(!is_divergent("my_crate::fail"));
         assert!(!is_divergent("std::panicking::set_hook"));
     }
 }

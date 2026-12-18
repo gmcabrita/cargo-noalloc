@@ -58,7 +58,9 @@ fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("scratch")
         .join(name);
-    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = std::fs::remove_dir_all(&dir) {
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+    }
     copy_dir(&fixture("small"), &dir);
     dir
 }
@@ -201,5 +203,30 @@ fn checks_a_binary() {
     assert_eq!(
         run.stdout,
         "src/main.rs:9: small::handle: calls <alloc::vec::Vec<u64>>::push\n"
+    );
+}
+
+#[test]
+fn prints_its_version() {
+    let run = noalloc(&fixture("small"), &["--version"]);
+    assert_eq!(
+        (run.code, run.stdout.as_str()),
+        (
+            0,
+            concat!("cargo-noalloc ", env!("CARGO_PKG_VERSION"), "\n")
+        ),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn an_unknown_option_cannot_run() {
+    let run = noalloc(&fixture("small"), &["--frobnicate"]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(
+        run.stderr.contains("unknown option --frobnicate"),
+        "{}",
+        run.stderr
     );
 }

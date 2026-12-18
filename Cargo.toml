@@ -2,12 +2,37 @@
 name = "cargo-noalloc"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+license = "BSD-3-Clause"
 description = "Checks that the code reachable from marked functions cannot allocate on the heap"
 readme = "README.md"
 keywords = ["allocation", "heap", "cargo-subcommand", "static-analysis"]
 categories = ["development-tools::cargo-plugins"]
+include = ["/src", "/allow.txt", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 [dependencies]
 object = { version = "0.41.1", default-features = false, features = ["read_core", "archive", "macho", "elf", "coff", "std"] }
 rustc-demangle = "0.1.28"
 serde_json = "1.0.157"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+# Rules that clippy enforces. CI runs clippy with `-D warnings`. AGENTS.md
+# lists the rules a lint cannot check.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+let_underscore_must_use = "warn"
+too_many_lines = "warn"
+unused_result_ok = "warn"
+unwrap_used = "warn"
+wildcard_enum_match_arm = "warn"

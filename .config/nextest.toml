@@ -1,0 +1,12 @@
+# nextest configuration (https://nexte.st/config).
+[profile.default]
+retries = 0
+# The CLI tests build fixture crates. Mark tests taking >30s as slow;
+# terminate after 300s as a deadlock stop-gap.
+slow-timeout = { period = "30s", terminate-after = 10 }
+
+[profile.ci]
+status-level = "skip"
+final-status-level = "slow"
+failure-output = "immediate-final"
+fail-fast = false

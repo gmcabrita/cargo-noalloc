@@ -5,6 +5,7 @@ pub mod allowlist;
 pub mod analysis;
 pub mod baseline;
 pub mod build;
+pub mod cli;
 pub mod directives;
 pub mod ir;
 pub mod names;
@@ -14,50 +15,22 @@ pub mod program;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::analysis::{Input, Reason};
-use crate::build::{Options, Workspace};
-use crate::program::Program;
-
-const USAGE: &str = "\
-Usage: cargo noalloc [options] [-- <cargo build args>]
-
-Reports each line that can allocate on the heap in the code reachable from
-functions marked `// noalloc:root`. Exits 1 when it finds one, and 2 when it
-cannot run.
-
-Options:
-  --manifest-path <path>  The Cargo.toml of the workspace to check
-  --profile <name>        The cargo profile to build with [default: release]
-  --target <triple>       The target to build for [default: the host]
-  -p, --package <spec>    A package to build (repeatable)
-  --features <list>       Features to enable
-  --all-features          Enable every feature
-  --no-default-features   Disable the default features
-  --allow <file>          A file of functions outside the workspace to take as
-                          allocating nothing, each as `kind: function` (repeatable)
-  --report                Print the call path behind each finding, what each
-                          exemption lets through, and the allowlist lines used
-  --baseline <file>       Fail only on allocations the file does not list, and
-                          on listed ones that are gone
-  --start                 Write the baseline from what is found now
-  --prune                 Delete the baseline lines that no longer allocate
-  -h, --help              Print this help
-";
+use crate::analysis::{Finding, Input, Outcome, Reason};
+use crate::build::Workspace;
+use crate::cli::{Args, Baseline, Command};
+use crate::program::{NodeId, Program};
 
 const BUILTIN_ALLOWLIST: &str = include_str!("../allow.txt");
 
-struct Args {
-    build: Options,
-    allow: Vec<PathBuf>,
-    report: bool,
-    baseline: Option<PathBuf>,
-    start: bool,
-    prune: bool,
-}
+/// Exit codes.
+const PASSED: i32 = 0;
+const FOUND: i32 = 1;
+const FAILED_TO_RUN: i32 = 2;
 
 pub fn main() -> i32 {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -73,131 +46,140 @@ pub fn main() -> i32 {
 }
 
 pub fn run(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let args = match parse_args(args) {
-        Ok(Some(a)) => a,
-        Ok(None) => {
-            let _ = write!(out, "{USAGE}");
-            return 0;
+    let args = match cli::parse(args) {
+        Ok(Command::Check(a)) => a,
+        Ok(Command::Help) => return print_or_fail(out, err, cli::USAGE),
+        Ok(Command::Version) => {
+            let version = concat!("cargo-noalloc ", env!("CARGO_PKG_VERSION"), "\n");
+            return print_or_fail(out, err, version);
         }
         Err(e) => {
-            let _ = writeln!(err, "cargo-noalloc: {e}\n\n{USAGE}");
-            return 2;
+            tell(err, format_args!("{e}\n\n{}", cli::USAGE));
+            return FAILED_TO_RUN;
         }
     };
     match check(&args, out, err) {
-        Ok(found) => i32::from(found),
+        Ok(true) => FOUND,
+        Ok(false) => PASSED,
         Err(e) => {
-            let _ = writeln!(err, "cargo-noalloc: {e}");
-            2
+            tell(err, e);
+            FAILED_TO_RUN
         }
     }
 }
 
-fn parse_args(args: Vec<OsString>) -> Result<Option<Args>, String> {
-    let mut a = Args {
-        build: Options {
-            manifest_path: None,
-            profile: "release".into(),
-            target: None,
-            cargo_args: Vec::new(),
-        },
-        allow: Vec::new(),
-        report: false,
-        baseline: None,
-        start: false,
-        prune: false,
-    };
-    let mut it = args.into_iter();
-    while let Some(arg) = it.next() {
-        let s = arg.to_string_lossy().to_string();
-        let (flag, inline) = match s.split_once('=') {
-            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
-            _ => (s.clone(), None),
-        };
-        let mut value = |name: &str| -> Result<String, String> {
-            match &inline {
-                Some(v) => Ok(v.clone()),
-                None => it
-                    .next()
-                    .map(|v| v.to_string_lossy().to_string())
-                    .ok_or(format!("{name} needs a value")),
-            }
-        };
-        match flag.as_str() {
-            "-h" | "--help" => return Ok(None),
-            "--manifest-path" => a.build.manifest_path = Some(value(&flag)?.into()),
-            "--profile" => a.build.profile = value(&flag)?,
-            "--release" => a.build.profile = "release".into(),
-            "--target" => a.build.target = Some(value(&flag)?),
-            "--allow" => a.allow.push(value(&flag)?.into()),
-            "--report" => a.report = true,
-            "--baseline" => a.baseline = Some(value(&flag)?.into()),
-            "--start" => a.start = true,
-            "--prune" => a.prune = true,
-            "-p" | "--package" | "--features" | "-F" => {
-                let v = value(&flag)?;
-                a.build.cargo_args.extend([flag.into(), v.into()]);
-            }
-            "--all-features"
-            | "--no-default-features"
-            | "--workspace"
-            | "--locked"
-            | "--offline"
-            | "--frozen" => a.build.cargo_args.push(flag.into()),
-            "--" => a.build.cargo_args.extend(it.by_ref()),
-            _ => return Err(format!("unknown option {s}")),
+fn print_or_fail(out: &mut dyn Write, err: &mut dyn Write, text: &str) -> i32 {
+    match out.write_all(text.as_bytes()) {
+        Ok(()) => PASSED,
+        Err(e) => {
+            tell(err, write_failed(e));
+            FAILED_TO_RUN
         }
     }
-    if (a.start || a.prune) && a.baseline.is_none() {
-        return Err("--start and --prune need --baseline".into());
-    }
-    if a.start && a.prune {
-        return Err("use one of --start and --prune".into());
-    }
-    Ok(Some(a))
 }
 
-/// Builds, checks, and prints the findings. Returns whether there were any.
+/// Prints a message for the person running the check. When stderr cannot
+/// be written there is no one left to tell, and the exit code still says
+/// what happened.
+fn tell(err: &mut dyn Write, message: impl Display) {
+    writeln!(err, "cargo-noalloc: {message}").unwrap_or_default();
+}
+
+fn write_failed(e: std::io::Error) -> String {
+    format!("writing the output: {e}")
+}
+
+/// Builds, checks, and prints the findings. Returns whether the check
+/// failed.
 fn check(args: &Args, out: &mut dyn Write, err: &mut dyn Write) -> Result<bool, String> {
     let ws = build::workspace(&args.build)?;
+    let allow = load_allowlist(&args.allow)?;
+    let mut program = compile(&args.build, &ws)?;
+    let locality = Locality::new(&ws);
+    let marked = read_directives(&mut program, &ws, &locality)?;
+    if marked.roots.is_empty() {
+        tell(err, "no `// noalloc:root` functions found");
+    }
+    let local_file = |f: &str| locality.is_local(f);
+    let allowed = |name: &str| allow.allows(name);
+    let outcome = analysis::check(&Input {
+        program: &program,
+        roots: &marked.roots,
+        local_file: &local_file,
+        exempt: &marked.exempt,
+        allowed: &allowed,
+    });
+    let current = describe(&outcome.findings, &locality, args.report);
+    let mut failed = match &args.baseline {
+        Baseline::None => print_findings(&current, out).map_err(write_failed)?,
+        Baseline::Start(path) => start_baseline(path, &current, err)?,
+        Baseline::Check(path) => check_baseline(path, &current, false, out, err)?,
+        Baseline::Prune(path) => check_baseline(path, &current, true, out, err)?,
+    };
+    failed |= print_exemptions(&outcome, &locality, args.report, out).map_err(write_failed)?;
+    Ok(failed)
+}
+
+fn load_allowlist(files: &[PathBuf]) -> Result<allowlist::Allowlist, String> {
     let mut allow = allowlist::Allowlist::default();
     allow
         .add(BUILTIN_ALLOWLIST)
         .map_err(|(line, e)| format!("allow.txt:{line}: {e}"))?;
-    allow.load(&args.allow)?;
-    let built = build::build(&args.build, &ws)?;
+    allow.load(files)?;
+    Ok(allow)
+}
+
+/// Builds the workspace and links its IR with the standard library's
+/// object code into one program.
+fn compile(options: &build::Options, ws: &Workspace) -> Result<Program, String> {
+    let built = build::build(options, ws)?;
     if built.ir_files.is_empty() {
         return Err("the build wrote no LLVM IR; is a wrapper around cargo or rustc replaying cached builds?".into());
     }
     let modules = parse_ir(&built.ir_files)?;
     let mut compiled = objects::ObjectCode::default();
-    for rlib in build::std_rlibs(args.build.target.as_deref())? {
+    for rlib in build::std_rlibs(options.target.as_deref())? {
         compiled.add_archive(&rlib)?;
     }
-    let mut program = program::link(modules, compiled);
+    let program = program::link(modules, compiled);
+    // The standard library always calls the allocator. Finding no call
+    // means this toolchain names it in a way the check does not know, and
+    // every allocation would go unreported.
+    if !program.nodes.iter().any(|n| names::is_allocator(&n.name)) {
+        return Err("found no call to the allocator in the build; this Rust toolchain may be too new or too old for cargo-noalloc".into());
+    }
+    Ok(program)
+}
 
-    let locality = Locality::new(&ws);
-    let local_file = |f: &str| locality.is_local(f);
-    let mut files = local_files(&program, &local_file);
-    files.extend(workspace_sources(&ws).into_iter().filter(|f| local_file(f)));
-    files.sort();
-    files.dedup();
-    let mut roots = Vec::new();
-    let mut exempt = HashSet::new();
+/// The roots and exempt lines the workspace's `// noalloc:` comments mark.
+struct Marked {
+    roots: Vec<NodeId>,
+    exempt: HashSet<(String, u32)>,
+}
+
+fn read_directives(
+    program: &mut Program,
+    ws: &Workspace,
+    locality: &Locality,
+) -> Result<Marked, String> {
+    let mut marked = Marked {
+        roots: Vec::new(),
+        exempt: HashSet::new(),
+    };
     let mut problems = Vec::new();
-    for file in &files {
-        let source = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    for file in source_files(program, ws, locality) {
+        let source = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
         let d = directives::parse(&source);
         for (line, msg) in d.errors {
-            problems.push(format!("{}:{line}: {msg}", locality.show(file)));
+            problems.push(format!("{}:{line}: {msg}", locality.show(&file)));
         }
         for e in d.exemptions {
-            exempt.insert((file.clone(), e.line));
+            marked.exempt.insert((file.clone(), e.line));
         }
         for root in d.roots {
-            let mut found = program.functions_at(file, root.line);
+            let mut found = program.functions_at(&file, root.line);
             if found.is_empty() {
-                found.extend(program.add_inlined_copies(file, root.line));
+                found.extend(program.add_inlined_copies(&file, root.line));
             }
             // rustc leaves out the code of a small function that calls
             // nothing, to inline it where it is used, so a plain function
@@ -205,139 +187,163 @@ fn check(args: &Args, out: &mut dyn Write, err: &mut dyn Write) -> Result<bool, 
             if found.is_empty() && root.generic {
                 problems.push(format!(
                     "{}:{}: no instance of this generic root is compiled; call it with concrete types in the workspace",
-                    locality.show(file),
+                    locality.show(&file),
                     root.line
                 ));
             }
-            roots.extend(found);
+            marked.roots.extend(found);
         }
     }
-    if !problems.is_empty() {
-        return Err(problems.join("\n"));
+    if problems.is_empty() {
+        Ok(marked)
+    } else {
+        Err(problems.join("\n"))
     }
-    if roots.is_empty() {
-        let _ = writeln!(err, "cargo-noalloc: no `// noalloc:root` functions found");
-    }
+}
 
-    let allowed = |name: &str| allow.allows(name);
-    let outcome = analysis::check(&Input {
-        program: &program,
-        roots: &roots,
-        local_file: &local_file,
-        exempt: &exempt,
-        allowed: &allowed,
-    });
+/// The workspace's source files, each named as the compiled code names it
+/// when it has code, so that directives match the code's lines.
+fn source_files(program: &Program, ws: &Workspace, locality: &Locality) -> Vec<String> {
+    let mut files = compiled_files(program, &|f| locality.is_local(f));
+    let compiled: HashSet<PathBuf> = files.iter().map(|f| build::canonical(f.as_ref())).collect();
+    files.extend(
+        workspace_sources(ws)
+            .into_iter()
+            .filter(|f| locality.is_local(f) && !compiled.contains(&build::canonical(f.as_ref()))),
+    );
+    files.sort();
+    files.dedup();
+    files
+}
 
+/// Each finding as a baseline entry, and as the text to print for it.
+fn describe(
+    findings: &[Finding],
+    locality: &Locality,
+    report: bool,
+) -> Vec<(baseline::Entry, String)> {
     let mut sources = Sources::default();
-    let mut current = Vec::new();
-    for f in &outcome.findings {
-        let reasons: Vec<String> = f.reasons.iter().map(|r| r.to_string()).collect();
-        let file = locality.show(&f.file);
-        let entry = baseline::Entry {
-            file: file.clone(),
-            function: f.function.clone(),
-            reasons: reasons.join("; "),
-            source: baseline::normalize_source(&sources.line(&f.file, f.line)),
-        };
-        let mut text = format!("{file}:{}: {}: {}\n", f.line, f.function, entry.reasons);
-        if args.report {
-            for r in &f.reasons {
-                if let Reason::Calls { path, .. } = r {
-                    text.push_str(&format!("    because {}\n", path.join(" > ")));
-                }
-            }
-        }
-        current.push((entry, text));
-    }
-
-    let mut failed = false;
-    match &args.baseline {
-        Some(path) if args.start => {
-            if path.exists() {
-                return Err(format!(
-                    "{} exists; delete it to start over",
-                    path.display()
-                ));
-            }
-            let entries: Vec<_> = current.into_iter().map(|(e, _)| e).collect();
-            write_file(path, &baseline::render(&entries))?;
-            let _ = writeln!(
-                err,
-                "cargo-noalloc: wrote {} allocations to {}",
-                entries.len(),
-                path.display()
-            );
-        }
-        Some(path) => {
-            let text =
-                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let listed = baseline::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            let diff = baseline::compare(
-                &listed,
-                current
-                    .iter()
-                    .map(|(e, t)| (e.clone(), t.clone()))
-                    .collect(),
-            );
-            for text in &diff.new {
-                let _ = write!(out, "{text}");
-            }
-            failed |= !diff.new.is_empty();
-            if args.prune && !diff.stale.is_empty() {
-                let mut kept = listed.clone();
-                for e in &diff.stale {
-                    if let Some(i) = kept.iter().position(|k| k == e) {
-                        kept.remove(i);
+    findings
+        .iter()
+        .map(|f| {
+            let reasons: Vec<String> = f.reasons.iter().map(ToString::to_string).collect();
+            let file = locality.show(&f.file);
+            let entry = baseline::Entry {
+                file: file.clone(),
+                function: f.function.clone(),
+                reasons: reasons.join("; "),
+                source: baseline::normalize_source(&sources.line(&f.file, f.line)),
+            };
+            let mut text = format!("{file}:{}: {}: {}\n", f.line, f.function, entry.reasons);
+            if report {
+                for r in &f.reasons {
+                    if let Reason::Calls { path, .. } = r {
+                        text.push_str("    because ");
+                        text.push_str(&path.join(" > "));
+                        text.push('\n');
                     }
                 }
-                write_file(path, &baseline::render(&kept))?;
-                let _ = writeln!(
-                    err,
-                    "cargo-noalloc: pruned {} lines from {}",
-                    diff.stale.len(),
-                    path.display()
-                );
-            } else {
-                for e in &diff.stale {
-                    let _ = writeln!(
-                        out,
-                        "{}: no longer allocates, so delete it from the baseline or run --prune: {e}",
-                        path.display()
-                    );
-                }
-                failed |= !diff.stale.is_empty();
             }
-        }
-        None => {
-            for (_, text) in &current {
-                let _ = write!(out, "{text}");
-            }
-            failed |= !current.is_empty();
-        }
-    }
+            (entry, text)
+        })
+        .collect()
+}
 
+fn print_findings(
+    current: &[(baseline::Entry, String)],
+    out: &mut dyn Write,
+) -> std::io::Result<bool> {
+    for (_, text) in current {
+        out.write_all(text.as_bytes())?;
+    }
+    Ok(!current.is_empty())
+}
+
+fn start_baseline(
+    path: &Path,
+    current: &[(baseline::Entry, String)],
+    err: &mut dyn Write,
+) -> Result<bool, String> {
+    if path.exists() {
+        return Err(format!(
+            "{} exists; delete it to start over",
+            path.display()
+        ));
+    }
+    let entries: Vec<baseline::Entry> = current.iter().map(|(e, _)| e.clone()).collect();
+    write_file(path, &baseline::render(&entries))?;
+    tell(
+        err,
+        format_args!("wrote {} allocations to {}", entries.len(), path.display()),
+    );
+    Ok(false)
+}
+
+fn check_baseline(
+    path: &Path,
+    current: &[(baseline::Entry, String)],
+    prune: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<bool, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let listed = baseline::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let diff = baseline::compare(&listed, current.to_vec());
+    for text in &diff.new {
+        out.write_all(text.as_bytes()).map_err(write_failed)?;
+    }
+    if prune {
+        if !diff.stale.is_empty() {
+            write_file(
+                path,
+                &baseline::render(&baseline::without(&listed, &diff.stale)),
+            )?;
+            tell(
+                err,
+                format_args!("pruned {} lines from {}", diff.stale.len(), path.display()),
+            );
+        }
+        return Ok(!diff.new.is_empty());
+    }
+    for e in &diff.stale {
+        writeln!(
+            out,
+            "{}: no longer allocates, so delete it from the baseline or run --prune: {e}",
+            path.display()
+        )
+        .map_err(write_failed)?;
+    }
+    Ok(!diff.new.is_empty() || !diff.stale.is_empty())
+}
+
+/// Prints the exemptions that let nothing through, which fail the check,
+/// and with `report`, what the others let through and the allowlist
+/// lines used.
+fn print_exemptions(
+    outcome: &Outcome,
+    locality: &Locality,
+    report: bool,
+    out: &mut dyn Write,
+) -> std::io::Result<bool> {
+    let mut failed = false;
     for ((file, line), covered) in &outcome.exemptions {
+        let file = locality.show(file);
         if covered.is_empty() {
-            let _ = writeln!(
+            writeln!(
                 out,
-                "{}:{line}: exemption lets nothing through; delete it",
-                locality.show(file)
-            );
+                "{file}:{line}: exemption lets nothing through; delete it"
+            )?;
             failed = true;
-        } else if args.report {
-            let _ = writeln!(
-                out,
-                "{}:{line}: exemption lets through:",
-                locality.show(file)
-            );
+        } else if report {
+            writeln!(out, "{file}:{line}: exemption lets through:")?;
             for r in covered {
-                let _ = writeln!(out, "    {r}");
+                writeln!(out, "    {r}")?;
             }
         }
     }
-    if args.report {
+    if report {
         for name in &outcome.allowed_used {
-            let _ = writeln!(out, "allowlist used: {name}");
+            writeln!(out, "allowlist used: {name}")?;
         }
     }
     Ok(failed)
@@ -354,18 +360,23 @@ struct Sources {
 }
 
 impl Sources {
+    /// The text of a line, or nothing for a line that is not in the file.
     fn line(&mut self, file: &str, line: u32) -> String {
         let lines = self.files.entry(file.to_string()).or_insert_with(|| {
             std::fs::read_to_string(file)
                 .map(|t| t.lines().map(String::from).collect())
                 .unwrap_or_default()
         });
-        lines.get(line as usize - 1).cloned().unwrap_or_default()
+        let index = usize::try_from(line).ok().and_then(|l| l.checked_sub(1));
+        index
+            .and_then(|i| lines.get(i))
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
 fn parse_ir(files: &[PathBuf]) -> Result<Vec<ir::Module>, String> {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let chunk = files.len().div_ceil(threads).max(1);
     std::thread::scope(|s| {
         let handles: Vec<_> = files
@@ -394,8 +405,9 @@ fn parse_ir(files: &[PathBuf]) -> Result<Vec<ir::Module>, String> {
     })
 }
 
-/// The workspace source files the compiled code came from.
-fn local_files(program: &Program, local_file: &dyn Fn(&str) -> bool) -> Vec<String> {
+/// The workspace source files the compiled code came from, as it names
+/// them.
+fn compiled_files(program: &Program, local_file: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut seen: HashSet<Arc<str>> = HashSet::new();
     for node in &program.nodes {
         if let Some(sp) = &node.subprogram {
@@ -431,7 +443,7 @@ fn workspace_sources(ws: &Workspace) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for e in entries.filter_map(|e| e.ok()) {
+        for e in entries.filter_map(Result::ok) {
             let path = e.path();
             let name = e.file_name();
             let name = name.to_string_lossy();
@@ -494,10 +506,18 @@ impl Locality {
         false
     }
 
-    /// A file's path relative to the workspace root, when it is under it.
+    /// A file's path relative to the workspace root when it is under it,
+    /// with `/` between components on every platform so that output and
+    /// baselines read the same everywhere.
     fn show(&self, file: &str) -> String {
         let path = build::canonical(Path::new(file));
-        path.strip_prefix(&self.root)
-            .map_or_else(|_| file.to_string(), |p| p.display().to_string())
+        match path.strip_prefix(&self.root) {
+            Ok(relative) => relative
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+            Err(_) => file.to_string(),
+        }
     }
 }

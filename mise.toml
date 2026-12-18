@@ -1,0 +1,33 @@
+# Mirrors CI: `mise run ci` runs every check CI runs on one platform.
+
+[tasks.fmt]
+description = "Check formatting"
+run = "cargo fmt --check"
+
+[tasks.clippy]
+description = "Lint with clippy, failing on any warning"
+run = "cargo clippy --all-targets --locked -- -D warnings"
+
+[tasks.test]
+description = "Run the tests with nextest (install once: cargo install cargo-nextest)"
+run = "cargo nextest run --locked"
+
+[tasks.msrv]
+description = "Check that the crate builds with the rust-version in Cargo.toml"
+run = '''cargo "+$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" check --locked --all-targets'''
+
+[tasks.package]
+description = "Build the crate as it would be published"
+run = "cargo package --locked"
+
+[tasks.lint-actions]
+description = "Lint the GitHub Actions workflows"
+run = "jactionlint"
+
+[tasks.ci]
+description = "Run every check CI runs"
+depends = ["fmt", "clippy", "test", "msrv", "package"]
+
+[tasks.install]
+description = "Install cargo-noalloc from this checkout"
+run = "cargo install --locked --path ."

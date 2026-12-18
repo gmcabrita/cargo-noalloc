@@ -5,7 +5,9 @@
 //! call sits on a path that can only end in a panic or abort, and the
 //! symbols global constants such as vtables point to.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Debug, Default)]
@@ -86,21 +88,61 @@ pub fn parse(text: &str) -> Module {
     let lines: Vec<&str> = text.lines().collect();
     let meta = Metadata::parse(&lines);
     let noreturn_groups = noreturn_attribute_groups(&lines);
+    let raw = scan(&lines, &noreturn_groups);
+    let symbol = |name: &str| Symbol {
+        name: name.to_string(),
+        local: raw.locals.contains(name),
+    };
+    let mut frames = FrameCache {
+        meta: &meta,
+        cache: HashMap::new(),
+        empty: Arc::from(Vec::new()),
+    };
+    let functions = raw
+        .functions
+        .into_iter()
+        .map(|f| finish_function(f, &mut frames, &noreturn_groups, &symbol))
+        .collect();
+    let globals = raw
+        .globals
+        .into_iter()
+        .map(|g| Global {
+            refs: g.refs.iter().map(|r| symbol(r)).collect(),
+            symbol: Symbol {
+                name: g.name,
+                local: g.local,
+            },
+        })
+        .collect();
+    Module {
+        functions,
+        globals,
+        declarations: raw.declarations,
+    }
+}
 
-    let mut raw_functions = Vec::new();
-    let mut raw_globals = Vec::new();
-    let mut declarations = Vec::new();
-    let mut locals = HashSet::new();
+/// A module's definitions and declarations before their symbols are
+/// resolved.
+#[derive(Default)]
+struct RawModule {
+    functions: Vec<RawFunction>,
+    globals: Vec<RawGlobal>,
+    declarations: Vec<Declaration>,
+    /// The names the module defines with local linkage.
+    locals: HashSet<String>,
+}
 
+fn scan(lines: &[&str], noreturn_groups: &HashSet<u32>) -> RawModule {
+    let mut m = RawModule::default();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         if line.starts_with("define ") {
-            let (function, next) = parse_function(&lines, i, &noreturn_groups);
+            let (function, next) = parse_function(lines, i, noreturn_groups);
             if function.local {
-                locals.insert(function.name.clone());
+                m.locals.insert(function.name.clone());
             }
-            raw_functions.push(function);
+            m.functions.push(function);
             i = next;
             continue;
         }
@@ -109,7 +151,7 @@ pub fn parse(text: &str) -> Module {
                 let noreturn = trailing_groups(after_params(line))
                     .any(|g| noreturn_groups.contains(&g))
                     || line.contains(" noreturn ");
-                declarations.push(Declaration {
+                m.declarations.push(Declaration {
                     name: name.to_string(),
                     noreturn,
                 });
@@ -118,91 +160,76 @@ pub fn parse(text: &str) -> Module {
             && let Some(global) = parse_global(line)
         {
             if global.local {
-                locals.insert(global.name.clone());
+                m.locals.insert(global.name.clone());
             }
-            raw_globals.push(global);
+            m.globals.push(global);
         }
         i += 1;
     }
+    m
+}
 
-    let symbol = |name: &str| Symbol {
-        name: name.to_string(),
-        local: locals.contains(name),
-    };
+/// The source frames of each `!DILocation`, built once each.
+struct FrameCache<'a> {
+    meta: &'a Metadata,
+    cache: HashMap<u32, Arc<[Frame]>>,
+    empty: Arc<[Frame]>,
+}
 
-    let mut frames_cache: HashMap<u32, Arc<[Frame]>> = HashMap::new();
-    let empty: Arc<[Frame]> = Arc::from(Vec::new());
-    let functions = raw_functions
-        .into_iter()
-        .map(|f| {
-            let doomed = doomed_blocks(&f.blocks);
-            let mut sites = Vec::new();
-            for raw in &f.sites {
-                let frames = match raw.dbg {
-                    Some(id) => frames_cache
-                        .entry(id)
-                        .or_insert_with(|| Arc::from(meta.frames(id)))
-                        .clone(),
-                    None => empty.clone(),
-                };
-                let doomed = doomed[raw.block];
-                let noreturn = raw.groups.iter().any(|g| noreturn_groups.contains(g));
-                let mut push = |target| {
-                    sites.push(Site {
-                        target,
-                        frames: frames.clone(),
-                        doomed,
-                        noreturn,
-                    })
-                };
-                match &raw.callee {
-                    Callee::Direct(name) => push(Target::Call(symbol(name))),
-                    Callee::Indirect => push(Target::Indirect),
-                    Callee::None => {}
-                }
-                for r in &raw.refs {
-                    push(Target::Ref(symbol(r)));
-                }
-            }
-            let mut locations: Vec<u32> = f.locations.iter().copied().collect();
-            locations.sort();
-            let locations = locations
-                .into_iter()
-                .map(|id| {
-                    frames_cache
-                        .entry(id)
-                        .or_insert_with(|| Arc::from(meta.frames(id)))
-                        .clone()
-                })
-                .collect();
-            Function {
-                symbol: Symbol {
-                    name: f.name,
-                    local: f.local,
-                },
-                noreturn: f.noreturn,
-                subprogram: f.dbg.and_then(|id| meta.subprogram(id)),
-                sites,
-                locations,
-            }
-        })
-        .collect();
+impl FrameCache<'_> {
+    fn get(&mut self, location: Option<u32>) -> Arc<[Frame]> {
+        let Some(id) = location else {
+            return self.empty.clone();
+        };
+        self.cache
+            .entry(id)
+            .or_insert_with(|| Arc::from(self.meta.frames(id)))
+            .clone()
+    }
+}
 
-    let globals = raw_globals
-        .into_iter()
-        .map(|g| Global {
-            symbol: Symbol {
-                name: g.name,
-                local: g.local,
-            },
-            refs: g.refs.iter().map(|r| symbol(r)).collect(),
-        })
-        .collect();
-
-    Module {
-        functions,
-        globals,
-        declarations,
+fn finish_function(
+    f: RawFunction,
+    frames: &mut FrameCache,
+    noreturn_groups: &HashSet<u32>,
+    symbol: &dyn Fn(&str) -> Symbol,
+) -> Function {
+    let doomed = doomed_blocks(&f.blocks);
+    let mut sites = Vec::new();
+    for raw in &f.sites {
+        let site = Site {
+            target: Target::Indirect,
+            frames: frames.get(raw.dbg),
+            doomed: doomed[raw.block],
+            noreturn: raw.groups.iter().any(|g| noreturn_groups.contains(g)),
+        };
+        match &raw.callee {
+            Callee::Direct(name) => sites.push(Site {
+                target: Target::Call(symbol(name)),
+                ..site.clone()
+            }),
+            Callee::Indirect => sites.push(site.clone()),
+            Callee::None => {}
+        }
+        sites.extend(raw.refs.iter().map(|r| Site {
+            target: Target::Ref(symbol(r)),
+            ..site.clone()
+        }));
+    }
+    let mut locations: Vec<u32> = f.locations.iter().copied().collect();
+    locations.sort_unstable();
+    Function {
+        symbol: Symbol {
+            name: f.name,
+            local: f.local,
+        },
+        noreturn: f.noreturn,
+        subprogram: f.dbg.and_then(|id| frames.meta.subprogram(id)),
+        sites,
+        locations: locations
+            .into_iter()
+            .map(|id| frames.get(Some(id)))
+            .collect(),
     }
 }
 
@@ -258,25 +285,7 @@ fn parse_function(
     start: usize,
     noreturn_groups: &HashSet<u32>,
 ) -> (RawFunction, usize) {
-    let header = lines[start];
-    let name = first_global_name(header).unwrap_or_default().to_string();
-    let before_name = &header[..header.find('@').unwrap_or(0)];
-    let local = before_name.contains(" internal ") || before_name.contains(" private ");
-    let tail = after_params(header);
-    let noreturn =
-        trailing_groups(tail).any(|g| noreturn_groups.contains(&g)) || tail.contains(" noreturn ");
-    let dbg = metadata_ref(tail, "!dbg !");
-
-    let mut f = RawFunction {
-        name,
-        local,
-        noreturn,
-        dbg,
-        blocks: vec![Block::default()],
-        sites: Vec::new(),
-        locations: HashSet::new(),
-    };
-
+    let mut f = RawFunction::from_header(lines[start], noreturn_groups);
     let mut i = start + 1;
     let mut first = true;
     while i < lines.len() {
@@ -288,69 +297,85 @@ fn parse_function(
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
-        // An instruction can continue on lines indented further, such as
-        // an invoke's `to label` and a switch's cases and closing `]`.
-        let joined: String;
-        let line = if i < lines.len() && is_continuation(lines[i]) {
-            let mut s = line.to_string();
-            while i < lines.len() && is_continuation(lines[i]) {
-                s.push(' ');
-                s.push_str(lines[i].trim_start());
-                i += 1;
+        let line = join_continuations(line, lines, &mut i);
+        if line.starts_with(' ') {
+            f.add_instruction(strip_assignment(line.trim_start()));
+        } else if let Some(label) = block_label(&line) {
+            if first {
+                f.blocks[0].name = label;
+            } else {
+                f.blocks.push(Block {
+                    name: label,
+                    ..Block::default()
+                });
             }
-            joined = s;
-            joined.as_str()
-        } else {
-            line
-        };
-        if !line.starts_with(' ') {
-            if let Some(label) = block_label(line) {
-                if first {
-                    f.blocks[0].name = label;
-                } else {
-                    f.blocks.push(Block {
-                        name: label,
-                        ..Block::default()
-                    });
-                }
-            }
-            first = false;
-            continue;
         }
         first = false;
-        let block = f.blocks.len() - 1;
-        let inst = strip_assignment(line.trim_start());
-        f.locations.extend(metadata_ref(inst, "!dbg !"));
+    }
+    (f, i)
+}
+
+/// An instruction can continue on lines indented further, such as an
+/// invoke's `to label` and a switch's cases and closing `]`. Joins them
+/// onto `line` and moves `next` past them.
+fn join_continuations<'a>(line: &'a str, lines: &[&str], next: &mut usize) -> Cow<'a, str> {
+    if !lines.get(*next).is_some_and(|l| is_continuation(l)) {
+        return Cow::Borrowed(line);
+    }
+    let mut joined = line.to_string();
+    while let Some(l) = lines.get(*next).filter(|l| is_continuation(l)) {
+        joined.push(' ');
+        joined.push_str(l.trim_start());
+        *next += 1;
+    }
+    Cow::Owned(joined)
+}
+
+impl RawFunction {
+    fn from_header(header: &str, noreturn_groups: &HashSet<u32>) -> RawFunction {
+        let before_name = &header[..header.find('@').unwrap_or(0)];
+        let tail = after_params(header);
+        RawFunction {
+            name: first_global_name(header).unwrap_or_default().to_string(),
+            local: before_name.contains(" internal ") || before_name.contains(" private "),
+            noreturn: trailing_groups(tail).any(|g| noreturn_groups.contains(&g))
+                || tail.contains(" noreturn "),
+            dbg: metadata_ref(tail, "!dbg !"),
+            blocks: vec![Block::default()],
+            sites: Vec::new(),
+            locations: HashSet::new(),
+        }
+    }
+
+    /// Adds an instruction, without any `%x = `, to the last block.
+    fn add_instruction(&mut self, inst: &str) {
+        let block = self.blocks.len() - 1;
+        self.locations.extend(metadata_ref(inst, "!dbg !"));
         let opcode = opcode(inst);
+        let b = &mut self.blocks[block];
         match opcode {
             "call" | "invoke" | "callbr" => {
-                f.sites.push(call_site(block, inst));
+                self.sites.push(call_site(block, inst));
                 if opcode != "call" {
-                    let b = &mut f.blocks[block];
                     b.ends = Ending::Branch;
                     b.successors.extend(labels(inst));
                 }
             }
             "br" | "switch" | "indirectbr" | "catchswitch" | "catchret" => {
-                let b = &mut f.blocks[block];
                 b.ends = Ending::Branch;
                 b.successors.extend(labels(inst));
             }
+            "cleanupret" if inst.contains("unwind to caller") => b.ends = Ending::Dead,
             "cleanupret" => {
-                let b = &mut f.blocks[block];
-                if inst.contains("unwind to caller") {
-                    b.ends = Ending::Dead;
-                } else {
-                    b.ends = Ending::Branch;
-                    b.successors.extend(labels(inst));
-                }
+                b.ends = Ending::Branch;
+                b.successors.extend(labels(inst));
             }
-            "unreachable" | "resume" => f.blocks[block].ends = Ending::Dead,
-            "ret" => f.blocks[block].ends = Ending::Return,
+            "unreachable" | "resume" => b.ends = Ending::Dead,
+            "ret" => b.ends = Ending::Return,
             _ => {
                 let refs = global_refs(inst, None);
                 if !refs.is_empty() {
-                    f.sites.push(RawSite {
+                    self.sites.push(RawSite {
                         block,
                         callee: Callee::None,
                         refs,
@@ -361,7 +386,6 @@ fn parse_function(
             }
         }
     }
-    (f, i)
 }
 
 fn is_continuation(line: &str) -> bool {
@@ -372,14 +396,14 @@ fn call_site(block: usize, inst: &str) -> RawSite {
     let dbg = metadata_ref(inst, "!dbg !");
     let groups = trailing_groups(inst).collect();
     let (callee, callee_span) = match find_callee(inst) {
-        Some((sigil, name, span)) if sigil == '@' => (Callee::Direct(name.to_string()), Some(span)),
+        Some(('@', name, span)) => (Callee::Direct(name.to_string()), Some(span)),
         Some((_, _, span)) => (Callee::Indirect, Some(span)),
         None if inst.contains(" asm ") => (Callee::None, None),
         None => (Callee::Indirect, None),
     };
     let callee = match &callee {
         Callee::Direct(name) if name.starts_with("llvm.") => Callee::None,
-        _ => callee,
+        Callee::Direct(_) | Callee::Indirect | Callee::None => callee,
     };
     RawSite {
         block,
@@ -693,10 +717,12 @@ impl Metadata {
             } else if body.starts_with("!DIFile(") {
                 let name = field_str(body, "filename").unwrap_or_default();
                 let dir = field_str(body, "directory").unwrap_or_default();
+                // `/rustc/<hash>/library/...` is absolute for the toolchain
+                // that wrote it, though not to Windows.
                 let path = if name.starts_with('/') || dir.is_empty() {
                     name
                 } else {
-                    format!("{dir}/{name}")
+                    Path::new(&dir).join(&name).to_string_lossy().into_owned()
                 };
                 Md::File(path)
             } else {
@@ -802,8 +828,8 @@ fn field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
         let starts_field = pos > 0 && matches!(body.as_bytes()[pos - 1], b'(' | b' ');
         let rest = &body[pos + key.len()..];
         if starts_field && let Some(value) = rest.strip_prefix(": ") {
-            if value.starts_with('"') {
-                let end = value[1..].find('"').map_or(value.len(), |e| e + 2);
+            if let Some(quoted) = value.strip_prefix('"') {
+                let end = quoted.find('"').map_or(value.len(), |e| e + 2);
                 return Some(&value[..end]);
             }
             let end = value.find([',', ')']).unwrap_or(value.len());
@@ -978,7 +1004,7 @@ attributes #9 = { cold noreturn nounwind }
             .iter()
             .filter_map(|s| match &s.target {
                 Target::Call(sym) => Some((sym.name.clone(), s.doomed)),
-                _ => None,
+                Target::Ref(_) | Target::Indirect => None,
             })
             .collect();
         assert_eq!(
@@ -1000,7 +1026,7 @@ attributes #9 = { cold noreturn nounwind }
             .iter()
             .filter_map(|s| match &s.target {
                 Target::Call(sym) => Some((sym.name.clone(), s.doomed)),
-                _ => None,
+                Target::Ref(_) | Target::Indirect => None,
             })
             .collect();
         assert_eq!(

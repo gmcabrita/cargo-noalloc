@@ -99,111 +99,153 @@ pub fn check(input: &Input) -> Outcome {
         .collect();
     let allowed: Vec<bool> = p.nodes.iter().map(|n| (input.allowed)(&n.name)).collect();
     let why = allocating(input, &local_node, &allowed);
-
-    let mut outcome = Outcome::default();
-    let mut findings: BTreeMap<(String, u32), Finding> = BTreeMap::new();
-    let mut seen = vec![false; p.nodes.len()];
-    let mut queue: VecDeque<NodeId> = VecDeque::new();
-    for &r in input.roots {
-        if !seen[r] {
-            seen[r] = true;
-            queue.push_back(r);
-        }
-    }
-    let mut push = |queue: &mut VecDeque<NodeId>, t: NodeId| {
-        if !seen[t] {
-            seen[t] = true;
-            queue.push_back(t);
-        }
+    let mut walk = Walk {
+        input,
+        local_node: &local_node,
+        allowed: &allowed,
+        why: &why,
+        outcome: Outcome::default(),
+        findings: BTreeMap::new(),
+        seen: vec![false; p.nodes.len()],
+        queue: VecDeque::new(),
+        reached: HashSet::new(),
     };
+    for &r in input.roots {
+        walk.push(r);
+    }
+    while let Some(n) = walk.queue.pop_front() {
+        walk.note_exempt_lines(&p.nodes[n]);
+        for site in &p.nodes[n].sites {
+            walk.visit(n, site);
+        }
+    }
+    for line in walk.reached {
+        walk.outcome.exemptions.entry(line).or_default();
+    }
+    walk.outcome.findings = walk.findings.into_values().collect();
+    walk.outcome
+}
 
-    let mut reached: HashSet<(String, u32)> = HashSet::new();
-    while let Some(n) = queue.pop_front() {
-        let node = &p.nodes[n];
+/// The walk from the roots through the code they reach.
+struct Walk<'a> {
+    input: &'a Input<'a>,
+    local_node: &'a [bool],
+    allowed: &'a [bool],
+    why: &'a [Option<Why>],
+    outcome: Outcome,
+    findings: BTreeMap<(String, u32), Finding>,
+    seen: Vec<bool>,
+    queue: VecDeque<NodeId>,
+    /// Exempt lines the walk reached, whether or not they let anything
+    /// through.
+    reached: HashSet<(String, u32)>,
+}
+
+impl Walk<'_> {
+    fn push(&mut self, n: NodeId) {
+        if !self.seen[n] {
+            self.seen[n] = true;
+            self.queue.push_back(n);
+        }
+    }
+
+    fn note_exempt_lines(&mut self, node: &Node) {
         for loc in &node.locations {
-            for f in loc.iter().filter(|f| (input.local_file)(&f.file)) {
+            for f in loc.iter().filter(|f| (self.input.local_file)(&f.file)) {
                 let key = (f.file.to_string(), f.line);
-                if input.exempt.contains(&key) {
-                    reached.insert(key);
+                if self.input.exempt.contains(&key) {
+                    self.reached.insert(key);
                 }
             }
         }
-        for site in &node.sites {
-            if site.doomed {
-                continue;
-            }
-            let target = site.target.map(|t| (t, &p.nodes[t]));
-            if target.is_some_and(|(_, t)| t.noreturn) {
-                continue;
-            }
-            if let Some((t, _)) = target
-                && allowed[t]
-            {
-                outcome.allowed_used.insert(p.nodes[t].name.clone());
-                continue;
-            }
-            let Some((frames, local)) = local_frame(site, node, local_node[n], input.local_file)
-            else {
-                if let Some((t, _)) = target {
-                    push(&mut queue, t);
-                }
-                continue;
-            };
-            // An allowed function the compiler inlined into this line.
-            if let Some(f) = frames[..local]
-                .iter()
-                .find(|f| (input.allowed)(&f.function))
-            {
-                outcome.allowed_used.insert(f.function.to_string());
-                continue;
-            }
-            let reason = match target {
-                None => Some(Reason::Indirect),
-                Some((t, _)) if local_node[t] => None,
-                Some((_, tn)) if names::is_allocator(&tn.name) && local == 0 => {
-                    Some(Reason::Allocates)
-                }
-                Some((t, _)) => why[t].map(|_| {
-                    let mut path: Vec<String> = frames[..local]
-                        .iter()
-                        .rev()
-                        .map(|f| f.function.to_string())
-                        .collect();
-                    path.extend(explain(p, &why, t));
-                    Reason::Calls {
-                        callee: path.first().cloned().unwrap_or_default(),
-                        by_reference: !site.call,
-                        path,
-                    }
-                }),
-            };
-            if let Some(line) = exempt_line(&frames, input) {
-                let covered = outcome.exemptions.entry(line).or_default();
-                match (reason, target) {
-                    (Some(r), _) => insert(covered, r),
-                    (None, Some((t, tn))) if local_node[t] => insert(
-                        covered,
-                        Reason::Unchecked {
-                            callee: tn.name.clone(),
-                        },
-                    ),
-                    _ => {}
-                }
-                continue;
-            }
+    }
+
+    /// Checks one call or reference of node `n`, and queues what it leads
+    /// to unless an exemption or the allowlist stops it.
+    fn visit(&mut self, n: NodeId, site: &Site) {
+        let p = self.input.program;
+        if site.doomed {
+            return;
+        }
+        let target = site.target.map(|t| (t, &p.nodes[t]));
+        if target.is_some_and(|(_, t)| t.noreturn) {
+            return;
+        }
+        if let Some((t, tn)) = target
+            && self.allowed[t]
+        {
+            self.outcome.allowed_used.insert(tn.name.clone());
+            return;
+        }
+        let Some((frames, local)) =
+            local_frame(site, &p.nodes[n], self.local_node[n], self.input.local_file)
+        else {
             if let Some((t, _)) = target {
-                push(&mut queue, t);
+                self.push(t);
             }
-            if let Some(reason) = reason {
-                record(&mut findings, &frames[local], reason);
+            return;
+        };
+        // An allowed function the compiler inlined into this line.
+        if let Some(f) = frames[..local]
+            .iter()
+            .find(|f| (self.input.allowed)(&f.function))
+        {
+            self.outcome.allowed_used.insert(f.function.to_string());
+            return;
+        }
+        let reason = self.reason(site, target, &frames[..local]);
+        if let Some(line) = exempt_line(&frames, self.input) {
+            let covered = self.outcome.exemptions.entry(line).or_default();
+            match (reason, target) {
+                (Some(r), _) => insert(covered, r),
+                (None, Some((t, tn))) if self.local_node[t] => insert(
+                    covered,
+                    Reason::Unchecked {
+                        callee: tn.name.clone(),
+                    },
+                ),
+                _ => {}
             }
+            return;
+        }
+        if let Some((t, _)) = target {
+            self.push(t);
+        }
+        if let Some(reason) = reason {
+            record(&mut self.findings, &frames[local], reason);
         }
     }
-    for line in reached {
-        outcome.exemptions.entry(line).or_default();
+
+    /// Why a site on a workspace line can allocate, if it can. `inlined`
+    /// are the library frames inlined into the line, innermost first.
+    fn reason(
+        &self,
+        site: &Site,
+        target: Option<(NodeId, &Node)>,
+        inlined: &[Frame],
+    ) -> Option<Reason> {
+        let Some((t, tn)) = target else {
+            return Some(Reason::Indirect);
+        };
+        if self.local_node[t] {
+            return None;
+        }
+        if names::is_allocator(&tn.name) && inlined.is_empty() {
+            return Some(Reason::Allocates);
+        }
+        self.why[t]?;
+        let mut path: Vec<String> = inlined
+            .iter()
+            .rev()
+            .map(|f| f.function.to_string())
+            .collect();
+        path.extend(explain(self.input.program, self.why, t));
+        Some(Reason::Calls {
+            callee: path.first().cloned().unwrap_or_default(),
+            by_reference: !site.call,
+            path,
+        })
     }
-    outcome.findings = findings.into_values().collect();
-    outcome
 }
 
 /// The frames of a site and the index of the innermost one in the
