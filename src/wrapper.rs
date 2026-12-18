@@ -17,6 +17,11 @@ use std::process::Command;
 /// Set in the environment of the wrapper so it knows to act as one.
 pub const WRAPPER_ENV: &str = "CARGO_NOALLOC_WRAPPER";
 
+/// Set when the build is for a target given with `--target`: a compile
+/// without one is then for the host, of code that runs inside the build,
+/// and needs no IR.
+pub const TARGET_BUILD_ENV: &str = "CARGO_NOALLOC_TARGET_BUILD";
+
 /// Added to a compile's stem for the file that records it.
 const RECORD_SUFFIX: &str = ".noalloc";
 
@@ -25,29 +30,43 @@ const RECORD_SUFFIX: &str = ".noalloc";
 pub struct Record {
     /// The target rustc compiled for; None for the host.
     pub target: Option<String>,
-    /// The IR files, by name, in the stem's directory.
-    pub ir: Vec<String>,
+    /// The program cargo ran as rustc.
+    pub rustc: PathBuf,
+    /// The IR files, by name in the stem's directory, with their lengths.
+    pub ir: Vec<(String, u64)>,
 }
 
 impl Record {
     fn render(&self) -> String {
-        let mut text = format!("target {}\n", self.target.as_deref().unwrap_or(""));
-        for file in &self.ir {
-            text.push_str("ir ");
-            text.push_str(file);
-            text.push('\n');
+        use std::fmt::Write as _;
+        let mut text = format!(
+            "target {}\nrustc {}\nfiles {}\n",
+            self.target.as_deref().unwrap_or(""),
+            self.rustc.display(),
+            self.ir.len()
+        );
+        for (file, len) in &self.ir {
+            // Writing to a String cannot fail.
+            writeln!(text, "ir {len} {file}").unwrap_or_default();
         }
         text
     }
 
+    /// Reads a record, which must list as many files as it says it has.
     fn parse(text: &str) -> Option<Record> {
         let mut lines = text.lines();
         let target = lines.next()?.strip_prefix("target ")?;
+        let rustc = lines.next()?.strip_prefix("rustc ")?;
+        let count: usize = lines.next()?.strip_prefix("files ")?.parse().ok()?;
         let ir = lines
-            .map(|l| l.strip_prefix("ir ").map(str::to_string))
+            .map(|l| {
+                let (len, name) = l.strip_prefix("ir ")?.split_once(' ')?;
+                Some((name.to_string(), len.parse().ok()?))
+            })
             .collect::<Option<Vec<_>>>()?;
-        Some(Record {
+        (ir.len() == count).then(|| Record {
             target: (!target.is_empty()).then(|| target.to_string()),
+            rustc: PathBuf::from(rustc),
             ir,
         })
     }
@@ -58,10 +77,18 @@ impl Record {
         Record::parse(&std::fs::read_to_string(record_file(stem)).ok()?)
     }
 
-    /// The paths of the IR files.
-    pub fn ir_files(&self, stem: &Path) -> Vec<PathBuf> {
+    /// The paths of the IR files, if each is there whole: as long as when
+    /// rustc wrote it.
+    pub fn ir_files(&self, stem: &Path) -> Option<Vec<PathBuf>> {
         let dir = stem.parent().unwrap_or(Path::new(""));
-        self.ir.iter().map(|f| dir.join(f)).collect()
+        self.ir
+            .iter()
+            .map(|(name, len)| {
+                let path = dir.join(name);
+                let whole = std::fs::metadata(&path).is_ok_and(|m| m.len() == *len);
+                whole.then_some(path)
+            })
+            .collect()
     }
 }
 
@@ -86,7 +113,9 @@ pub fn wrap(args: Vec<OsString>) -> i32 {
             eprintln!("cargo-noalloc: {e}");
             return 2;
         }
-        cmd.arg("--emit=llvm-ir");
+        if compile.wants_ir {
+            cmd.arg("--emit=llvm-ir");
+        }
     }
     let code = match cmd.status() {
         Ok(s) => s.code().unwrap_or(1),
@@ -97,7 +126,7 @@ pub fn wrap(args: Vec<OsString>) -> i32 {
     };
     if code == 0
         && let Some(compile) = &compile
-        && let Err(e) = record(compile)
+        && let Err(e) = record(compile, rustc)
     {
         eprintln!("cargo-noalloc: {e}");
         return 2;
@@ -107,7 +136,7 @@ pub fn wrap(args: Vec<OsString>) -> i32 {
 
 /// Deletes the IR and record of the crate's last compile.
 fn forget_last(stem: &Path) -> Result<(), String> {
-    for old in ir_files_for(stem).into_iter().chain([record_file(stem)]) {
+    for old in ir_files_for(stem)?.into_iter().chain([record_file(stem)]) {
         if let Err(e) = std::fs::remove_file(&old)
             && e.kind() != ErrorKind::NotFound
         {
@@ -120,13 +149,23 @@ fn forget_last(stem: &Path) -> Result<(), String> {
 /// Records the target and IR files of a compile that succeeded. The file
 /// is created anew, so it never writes through a file or link left in
 /// its place.
-fn record(compile: &Compile) -> Result<(), String> {
-    let ir = ir_files_for(&compile.stem)
-        .iter()
-        .filter_map(|p| p.file_name()?.to_str().map(str::to_string))
-        .collect();
+fn record(compile: &Compile, rustc: &OsString) -> Result<(), String> {
+    let mut ir = Vec::new();
+    if compile.wants_ir {
+        for path in ir_files_for(&compile.stem)? {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("{}: not a UTF-8 name", path.display()))?;
+            let len = std::fs::metadata(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .len();
+            ir.push((name.to_string(), len));
+        }
+    }
     let record = Record {
         target: compile.target.clone(),
+        rustc: PathBuf::from(rustc),
         ir,
     };
     let path = record_file(&compile.stem);
@@ -139,27 +178,32 @@ fn record(compile: &Compile) -> Result<(), String> {
 }
 
 /// The IR files of one compile: `name-hash.ll`, or one per codegen unit.
-fn ir_files_for(stem: &Path) -> Vec<PathBuf> {
+/// A directory that cannot be read is an error, not an empty list.
+fn ir_files_for(stem: &Path) -> Result<Vec<PathBuf>, String> {
     let (Some(dir), Some(prefix)) = (stem.parent(), stem.file_name().and_then(|n| n.to_str()))
     else {
-        return Vec::new();
+        return Err(format!("{}: not a compile's stem", stem.display()));
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+    let mut files = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(files),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                return false;
-            };
-            name.strip_prefix(prefix)
-                .is_some_and(|rest| rest == ".ll" || rest.starts_with('.') && rest.ends_with(".ll"))
-        })
-        .collect();
+    for e in entries {
+        let path = e.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest == ".ll" || rest.starts_with('.') && rest.ends_with(".ll"))
+        {
+            files.push(path);
+        }
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -168,11 +212,18 @@ struct Compile {
     /// extra filename.
     stem: PathBuf,
     target: Option<String>,
+    /// Compiles code that ends up in the program, and so needs IR.
+    wants_ir: bool,
 }
 
-/// A compile that produces code, as opposed to a query such as `-vV` or
-/// a proc macro, which runs inside the compiler.
+/// A compile that produces code, as opposed to a query such as `-vV`, a
+/// proc macro, or a build script, which run inside the build.
 fn compile(args: &[OsString]) -> Option<Compile> {
+    compile_for(args, std::env::var_os(TARGET_BUILD_ENV).is_some())
+}
+
+/// [`compile`], for a build for a target given with `--target` or not.
+fn compile_for(args: &[OsString], target_build: bool) -> Option<Compile> {
     let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
     let value = |flag: &str| -> Option<&str> {
         args.iter().enumerate().find_map(|(i, a)| {
@@ -184,7 +235,11 @@ fn compile(args: &[OsString]) -> Option<Compile> {
         })
     };
     let crate_name = value("--crate-name")?;
-    if value("--crate-type") == Some("proc-macro") || !args.iter().any(|a| a.starts_with("--emit"))
+    let crate_type = value("--crate-type");
+    let build_script = crate_name.starts_with("build_script_") && crate_type == Some("bin");
+    if crate_type == Some("proc-macro")
+        || build_script
+        || !args.iter().any(|a| a.starts_with("--emit"))
     {
         return None;
     }
@@ -201,9 +256,11 @@ fn compile(args: &[OsString]) -> Option<Compile> {
             c.strip_prefix("extra-filename=")
         })
         .unwrap_or("");
+    let target = value("--target").map(str::to_string);
     Some(Compile {
         stem: Path::new(out_dir).join(format!("{crate_name}{extra}")),
-        target: value("--target").map(str::to_string),
+        wants_ir: target.is_some() || !target_build,
+        target,
     })
 }
 
@@ -242,16 +299,23 @@ mod tests {
             "x86_64-pc-windows-msvc",
         ]);
         assert_eq!(
-            compile(&args),
+            compile_for(&args, true),
             Some(Compile {
                 stem: PathBuf::from("/t/out/demo-0a1b"),
                 target: Some("x86_64-pc-windows-msvc".into()),
+                wants_ir: true,
             })
         );
+        let host = &args[..args.len() - 2];
+        assert!(
+            !compile_for(host, true).unwrap().wants_ir,
+            "a host compile in a target build"
+        );
+        assert!(compile_for(host, false).unwrap().wants_ir);
     }
 
     #[test]
-    fn wraps_build_scripts_but_not_proc_macros_or_queries() {
+    fn leaves_build_scripts_proc_macros_and_queries_alone() {
         let script = os(&[
             "--crate-name",
             "build_script_build",
@@ -261,7 +325,7 @@ mod tests {
             "--out-dir",
             "/t",
         ]);
-        assert!(compile(&script).is_some());
+        assert_eq!(compile_for(&script, false), None);
         let proc_macro = os(&[
             "--crate-name",
             "derive",
@@ -271,23 +335,44 @@ mod tests {
             "--out-dir",
             "/t",
         ]);
-        assert_eq!(compile(&proc_macro), None);
-        assert_eq!(compile(&os(&["-vV"])), None);
+        assert_eq!(compile_for(&proc_macro, false), None);
+        assert_eq!(compile_for(&os(&["-vV"]), false), None);
     }
 
     #[test]
     fn a_record_round_trips() {
         let record = Record {
             target: Some("aarch64-unknown-linux-gnu".into()),
-            ir: vec!["a-0a1b.ll".into(), "a-0a1b.a.x-cgu.0.ll".into()],
+            rustc: PathBuf::from("/r/rustc"),
+            ir: vec![("a-0a1b.ll".into(), 10), ("a-0a1b.a x-cgu.0.ll".into(), 0)],
         };
-        assert_eq!(Record::parse(&record.render()), Some(record));
+        let text = record.render();
+        assert_eq!(Record::parse(&text), Some(record));
         let host = Record {
             target: None,
+            rustc: PathBuf::from("rustc"),
             ir: Vec::new(),
         };
         assert_eq!(Record::parse(&host.render()), Some(host));
-        assert_eq!(Record::parse("target x\nnot a file line\n"), None);
+        let short: String = text.lines().take(4).map(|l| format!("{l}\n")).collect();
+        assert_eq!(Record::parse(&short), None, "a record missing a file line");
+        assert_eq!(
+            Record::parse("target x\nrustc r\nfiles 0\nnot a file line\n"),
+            None
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_record_round_trips(
+            target in proptest::option::of("[a-z0-9_-]{1,20}"),
+            rustc in "[a-zA-Z0-9/_. -]{1,30}",
+            ir in proptest::collection::vec(("[a-zA-Z0-9_. -]{1,20}", 0u64..1 << 40), 0..6),
+        ) {
+            let record = Record { target, rustc: PathBuf::from(rustc.trim()), ir };
+            proptest::prop_assume!(!record.rustc.as_os_str().is_empty());
+            proptest::prop_assert_eq!(Record::parse(&record.render()), Some(record));
+        }
     }
 
     #[test]
@@ -304,7 +389,7 @@ mod tests {
         let other = dir.join("demo-0a1b2.ll");
         std::fs::write(&other, "another compile").unwrap();
         forget_last(&stem).unwrap();
-        assert!(ir_files_for(&stem).is_empty());
+        assert!(ir_files_for(&stem).unwrap().is_empty());
         assert_eq!(Record::read(&stem), None);
         assert!(other.exists());
     }
@@ -353,13 +438,15 @@ mod tests {
             args.split_whitespace().any(|a| a == "--emit=llvm-ir"),
             "{args}"
         );
+        let record = Record::read(&dir.join("demo")).unwrap();
+        assert_eq!(record.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+        assert_eq!(record.ir, vec![("demo.ll".to_string(), 2)]);
         assert_eq!(
-            Record::read(&dir.join("demo")),
-            Some(Record {
-                target: Some("x86_64-unknown-linux-gnu".into()),
-                ir: vec!["demo.ll".into()],
-            })
+            record.ir_files(&dir.join("demo")),
+            Some(vec![dir.join("demo.ll")])
         );
+        std::fs::write(dir.join("demo.ll"), "a longer file").unwrap();
+        assert_eq!(record.ir_files(&dir.join("demo")), None, "a changed file");
 
         let (code, _) = wrap_fake_rustc(&dir, &compile, "", 3);
         assert_eq!(code, 3);

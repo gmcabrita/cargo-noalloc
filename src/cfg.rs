@@ -82,6 +82,17 @@ impl<T: Copy> Cfg<T> {
     /// ends in unwinding, or in an `unreachable` reached after a call to a
     /// function that `diverges`.
     pub fn doomed(&self, diverges: impl Fn(T) -> bool) -> Vec<bool> {
+        self.doomed_except(diverges, |_| false)
+    }
+
+    /// [`Cfg::doomed`], with the blocks `returns` picks taken as ways
+    /// out: for code inlined from another function, the blocks where the
+    /// caller's code runs again.
+    pub fn doomed_except(
+        &self,
+        diverges: impl Fn(T) -> bool,
+        returns: impl Fn(usize) -> bool,
+    ) -> Vec<bool> {
         let gate_diverges = |gate: Gate<T>| match gate {
             Gate::None => true,
             Gate::Callee(t) => diverges(t),
@@ -90,10 +101,14 @@ impl<T: Copy> Cfg<T> {
         let mut doomed: Vec<bool> = self
             .blocks
             .iter()
-            .map(|b| match b.ends {
-                Ending::Unwind => true,
-                Ending::Unreachable => gate_diverges(b.gate),
-                Ending::Open | Ending::Branch | Ending::Return => false,
+            .enumerate()
+            .map(|(i, b)| {
+                !returns(i)
+                    && match b.ends {
+                        Ending::Unwind => true,
+                        Ending::Unreachable => gate_diverges(b.gate),
+                        Ending::Open | Ending::Branch | Ending::Return => false,
+                    }
             })
             .collect();
         // Each pass dooms at least one more block or ends the loop.
@@ -101,7 +116,7 @@ impl<T: Copy> Cfg<T> {
         while changed {
             changed = false;
             for (i, b) in self.blocks.iter().enumerate() {
-                if doomed[i] || b.ends != Ending::Branch || b.successors_len == 0 {
+                if doomed[i] || returns(i) || b.ends != Ending::Branch || b.successors_len == 0 {
                     continue;
                 }
                 let invoke = !matches!(b.gate, Gate::None);
@@ -185,6 +200,44 @@ mod tests {
     }
 
     #[test]
+    fn an_invokes_unwind_path_and_doomed_normal_path_count_as_paths() {
+        // `start` invokes callee 1, to `next` or to `cleanup`.
+        let cfg = |next: Ending, cleanup: Ending, gate| Cfg {
+            blocks: vec![
+                block(Ending::Branch, (0, 2), gate, false),
+                block(next, (2, 0), Gate::None, false),
+                block(cleanup, (2, 0), Gate::None, false),
+            ],
+            successors: vec![1, 2],
+        };
+        // The normal path leads to a panic that is not the call's own.
+        let doomed_next = cfg(Ending::Unwind, Ending::Unwind, Gate::Callee(1));
+        assert!(doomed_next.doomed(|_| false)[0]);
+        // A diverging callee whose unwinding is caught and returns.
+        let caught = cfg(Ending::Unwind, Ending::Return, Gate::Callee(1));
+        assert!(!caught.doomed(|_| true)[0]);
+        // A call through a pointer to a bare `unreachable` may loop.
+        let unknown = Cfg {
+            blocks: vec![
+                block(Ending::Branch, (0, 2), Gate::Unknown, false),
+                block(Ending::Unreachable, (2, 0), Gate::None, true),
+                block(Ending::Unwind, (2, 0), Gate::None, false),
+            ],
+            successors: vec![1, 2],
+        };
+        assert!(!unknown.doomed(|_| true)[0]);
+        let open = cfg(Ending::Unwind, Ending::Unwind, Gate::None);
+        let open = Cfg {
+            blocks: vec![
+                block(Ending::Open, (0, 0), Gate::None, false),
+                open.blocks[1],
+            ],
+            ..open
+        };
+        assert!(!open.doomed(|_| true)[0]);
+    }
+
+    #[test]
     fn a_branch_to_an_unknown_block_is_a_way_out() {
         let cfg = Cfg {
             blocks: vec![
@@ -217,7 +270,7 @@ mod tests {
         use proptest::prelude::*;
         let block = (
             0u8..5,
-            proptest::collection::vec(0u32..9, 0..3),
+            proptest::collection::vec(0u32..9, 0..4),
             0u8..6,
             any::<bool>(),
         );
@@ -253,6 +306,36 @@ mod tests {
     }
 
     proptest::proptest! {
+        #[test]
+        fn a_block_that_can_reach_a_return_is_never_doomed(cfg in any_cfg()) {
+            // With no callee diverging, a block from which a `return`, an
+            // unknown end, or an unknown block can be reached is live.
+            let doomed = cfg.doomed(|_| false);
+            let mut live: Vec<bool> = cfg
+                .blocks
+                .iter()
+                .map(|b| matches!(b.ends, Ending::Return | Ending::Open))
+                .collect();
+            loop {
+                let mut changed = false;
+                for (i, b) in cfg.blocks.iter().enumerate() {
+                    let succ = &cfg.successors[b.successors_start as usize..][..b.successors_len as usize];
+                    let reaches = b.ends == Ending::Branch
+                        && succ.iter().any(|&s| s == UNKNOWN || live[s as usize]);
+                    if !live[i] && reaches {
+                        live[i] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for (i, (d, l)) in doomed.iter().zip(&live).enumerate() {
+                proptest::prop_assert!(!(d & l), "block {i}");
+            }
+        }
+
         #[test]
         fn more_divergent_callees_never_doom_fewer_blocks(
             cfg in any_cfg(),

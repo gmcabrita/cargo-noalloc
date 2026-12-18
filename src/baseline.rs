@@ -203,10 +203,22 @@ mod tests {
             let baseline: Vec<Entry> = listed.iter().map(|&n| entry_for(n)).collect();
             let current: Vec<(Entry, u8)> = found.iter().map(|&n| (entry_for(n), n)).collect();
             let diff = compare(&baseline, &current);
-            let matched = current.len() - diff.new.len();
-            proptest::prop_assert_eq!(matched + diff.stale.len(), baseline.len());
             let kept = without(&baseline, &diff.stale);
-            proptest::prop_assert_eq!(kept.len(), matched);
+            let sorted = |mut v: Vec<Entry>| {
+                v.sort();
+                v
+            };
+            // The baseline is what still matches plus what is stale.
+            let mut whole = kept.clone();
+            whole.extend(diff.stale.iter().cloned());
+            proptest::prop_assert_eq!(sorted(whole), sorted(baseline.clone()));
+            // The findings are what matches plus what is new.
+            let mut found_again: Vec<Entry> = kept.clone();
+            found_again.extend(diff.new.iter().map(|&&n| entry_for(n)));
+            let current_entries: Vec<Entry> = current.iter().map(|(e, _)| e.clone()).collect();
+            proptest::prop_assert_eq!(sorted(found_again), sorted(current_entries));
+            // After pruning, nothing is stale.
+            proptest::prop_assert!(compare(&kept, &current).stale.is_empty());
         }
     }
 }

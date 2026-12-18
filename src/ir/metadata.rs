@@ -380,14 +380,12 @@ mod tests {
 
     #[test]
     fn rejects_an_id_beyond_the_input() {
+        let file = |id: u32| format!("!{id} = !DIFile(filename: \"/a.rs\", directory: \"\")");
+        let (last, beyond, far) = (file(100), file(101), file(u32::MAX));
         let mut meta = Metadata::default();
-        assert!(
-            meta.add(
-                "!4294967295 = !DIFile(filename: \"/a.rs\", directory: \"\")",
-                100
-            )
-            .is_err()
-        );
+        assert!(meta.add(&last, 100).is_ok());
+        assert!(meta.add(&beyond, 100).is_err());
+        assert!(meta.add(&far, 100).is_err());
     }
 
     #[test]

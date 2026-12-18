@@ -110,11 +110,6 @@ pub fn leading_number(text: &str) -> Option<u32> {
     text[..digits].parse().ok()
 }
 
-/// The attribute group numbers (`#12`) in some text.
-pub fn attribute_groups(text: &str) -> impl Iterator<Item = u32> + '_ {
-    find_all(text, " #").filter_map(|i| leading_number(&text[i + 2..]))
-}
-
 /// The number of a metadata attachment such as `!dbg !12`.
 pub fn metadata_ref(text: &str, key: &str) -> Option<u32> {
     leading_number(&text[find(text, key)? + key.len()..])
@@ -137,13 +132,16 @@ pub fn strip_assignment(inst: &str) -> &str {
     inst
 }
 
+/// An instruction's opcode. An instruction without operands, such as
+/// `unreachable, !dbg !12`, has its metadata after a comma.
 pub fn opcode(inst: &str) -> &str {
     let mut words = inst.split_ascii_whitespace();
     let first = words.next().unwrap_or("");
-    match first {
+    let word = match first {
         "tail" | "musttail" | "notail" => words.next().unwrap_or(""),
         _ => first,
-    }
+    };
+    word.trim_end_matches(',')
 }
 
 /// The blocks an instruction can branch to.
@@ -257,9 +255,14 @@ mod tests {
     }
 
     #[test]
-    fn reads_attribute_groups_and_metadata_refs() {
+    fn reads_an_opcode_followed_by_metadata() {
+        assert_eq!(opcode("unreachable, !dbg !12"), "unreachable");
+        assert_eq!(opcode("tail call void @f()"), "call");
+    }
+
+    #[test]
+    fn reads_metadata_refs_and_parameter_lists() {
         let inst = "call void @p() #9, !dbg !20";
-        assert_eq!(attribute_groups(inst).collect::<Vec<_>>(), vec![9]);
         assert_eq!(metadata_ref(inst, "!dbg !"), Some(20));
         assert_eq!(
             after_params("define void @f(ptr (i8)) #4 !dbg !1 {"),
@@ -281,7 +284,6 @@ mod tests {
             let _callee = find_callee(&line);
             global_refs(&line, None, |_| {});
             let _tail = after_params(&line);
-            let _groups: Vec<u32> = attribute_groups(&line).collect();
             let _labels: Vec<&str> = labels(&line).collect();
             let _parts = (opcode(&line), strip_assignment(&line), block_label(&line));
         }

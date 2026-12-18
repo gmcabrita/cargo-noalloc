@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::hash::FxHashMap;
 use crate::paths::canonical;
-use crate::wrapper::{Record, WRAPPER_ENV};
+use crate::wrapper::{Record, TARGET_BUILD_ENV, WRAPPER_ENV};
 
 pub struct Workspace {
     pub root: PathBuf,
@@ -37,6 +37,9 @@ pub struct Output {
     pub ir_files: Vec<PathBuf>,
     /// The target every crate was compiled for; None for the host.
     pub target: Option<String>,
+    /// The program cargo ran as rustc, whose standard library the build
+    /// linked against.
+    pub rustc: Option<PathBuf>,
 }
 
 fn cargo() -> OsString {
@@ -102,26 +105,30 @@ pub fn build(options: &Options, ws: &Workspace) -> Result<Output, String> {
         }
     }
 
-    let mut records = Vec::with_capacity(stems.len());
-    for (crate_name, stem) in &stems {
-        let record = Record::read(stem).ok_or_else(|| missing_ir(crate_name, &target_dir))?;
-        let files = record.ir_files(stem);
-        if files.is_empty() || !files.iter().all(|f| f.exists()) {
-            return Err(missing_ir(crate_name, &target_dir));
+    let records = stems
+        .iter()
+        .map(|(crate_name, stem)| {
+            Record::read(stem)
+                .map(|r| (crate_name, stem, r))
+                .ok_or_else(|| missing_ir(crate_name, &target_dir))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let target = build_target(records.iter().map(|(_, _, r)| r.target.as_deref()))?;
+    let mut ir_files = Vec::new();
+    let mut rustc = None;
+    for (crate_name, stem, record) in records.iter().filter(|(_, _, r)| r.target == target) {
+        match record.ir_files(stem) {
+            Some(files) if !files.is_empty() => ir_files.extend(files),
+            _ => return Err(missing_ir(crate_name, &target_dir)),
         }
-        records.push((record.target, files));
+        rustc.get_or_insert_with(|| record.rustc.clone());
     }
-    let target = build_target(records.iter().map(|(t, _)| t.as_deref()))?;
-    let mut ir_files: Vec<PathBuf> = records
-        .into_iter()
-        .filter(|(t, _)| *t == target)
-        .flat_map(|(_, files)| files)
-        .collect();
     ir_files.sort();
     ir_files.dedup();
     Ok(Output {
         ir_files,
         target: target.or_else(|| options.target.clone()),
+        rustc,
     })
 }
 
@@ -167,11 +174,12 @@ fn build_command(options: &Options, target_dir: &Path) -> Result<Command, String
         cmd.arg("--manifest-path").arg(m);
     }
     if let Some(t) = &options.target {
-        cmd.arg("--target").arg(t);
+        cmd.arg("--target").arg(t).env(TARGET_BUILD_ENV, "1");
     }
     cmd.args(&options.cargo_args)
         .env("RUSTC_WRAPPER", &exe)
         .env(WRAPPER_ENV, "1")
+        .env_remove(TARGET_BUILD_ENV)
         // Line tables give each call its inlined source frames.
         .env(
             format!("CARGO_PROFILE_{profile_env}_DEBUG"),
@@ -328,9 +336,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The standard library's rlibs for a target, or the host.
-pub fn std_rlibs(target: Option<&str>) -> Result<Vec<PathBuf>, String> {
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+/// The rustc cargo runs, unless a setting names another: `RUSTC`, or the
+/// one next to cargo, as in a rustup toolchain.
+pub fn default_rustc() -> PathBuf {
+    if let Some(rustc) = std::env::var_os("RUSTC") {
+        return PathBuf::from(rustc);
+    }
+    let sibling =
+        PathBuf::from(cargo()).with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    if sibling.is_absolute() && sibling.exists() {
+        return sibling;
+    }
+    PathBuf::from("rustc")
+}
+
+/// The standard library's rlibs for a target, or the host, of `rustc`.
+pub fn std_rlibs(target: Option<&str>, rustc: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    let rustc = rustc.map_or_else(default_rustc, Path::to_path_buf);
     let mut cmd = Command::new(&rustc);
     cmd.args(["--print", "target-libdir"]);
     if let Some(t) = target {

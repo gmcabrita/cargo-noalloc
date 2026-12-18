@@ -72,6 +72,9 @@ jobs:
         with:
           version: 0.51.4
 
+      - name: Check the rules against their tests
+        run: npx --yes @ast-grep/cli@0.51.4 test --skip-snapshot-tests
+
   test:
     name: Test (${{ matrix.os }})
     strategy:

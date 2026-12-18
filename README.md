@@ -83,18 +83,26 @@ flowchart LR
   precompiled, so it is read from the relocations of its object files.
 - A call is skipped when every path from it ends in a panic or abort:
   in unwinding, or in a call to a function that diverges, which is one
-  whose every path does the same. So `assert!(x, "{}", format!(..))`,
-  `expect`, and index checks pass. A `-> !` function that loops forever,
-  such as an event loop, does not diverge this way, and is checked.
+  whose every path does the same. The standard library's panic and abort
+  functions diverge; a `-> !` that only a declaration states, or a
+  function that loops forever, such as an event loop, does not. So
+  `assert!(x, "{}", format!(..))`, `expect`, and index checks pass. A
+  workspace function called on the way to a panic is still checked unless
+  it always panics itself: it may run for long before it returns, as a
+  server loop that returns only to fail does. Library code on that path,
+  such as formatting the message, is taken to be part of the panic.
 - Passing a function or vtable counts as calling it. Writing into a
   `String` through `write!` passes `String`'s `fmt::Write` vtable, whose
   methods grow the string, so it is reported.
 - A root is checked through each instance the workspace compiles and
   each copy rustc inlined into other functions, so a generic root is
   checked for every type it is used with. An `async fn` root is checked
-  through its body, which rustc compiles as a separate function.
+  through its state machine, which rustc compiles only where the future is
+  polled; without one, the check stops with an error.
 - A `#[global_allocator]` in the workspace is the allocator: what reaches
-  it is reported where it was called, not inside the allocator.
+  it is reported where it was called, not inside the allocator, even where
+  LLVM inlined it. An allocator whose code LLVM folds away entirely, as one
+  that only computes an address, leaves nothing to see.
 
 `--report` prints the call path behind each finding:
 

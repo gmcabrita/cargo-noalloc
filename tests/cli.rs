@@ -669,3 +669,172 @@ fn ir_that_a_build_did_not_write_stops_the_check() {
     let run = noalloc(&dir, &[]);
     assert_eq!(run.code, 2, "{}", run.stdout);
 }
+
+#[test]
+fn a_root_inlined_before_an_exit_is_checked_as_it_returns() {
+    let dir = scratch("inlined-exit");
+    std::fs::remove_file(dir.join("src/lib.rs")).unwrap();
+    write(
+        &dir,
+        "src/main.rs",
+        "struct State {\n    items: Vec<u64>,\n}\n\n// noalloc:root\nfn run(state: &mut State, n: u64) {\n    state.items.push(n);\n    state.items.push(n + 1);\n}\n\nfn main() {\n    let mut state = State { items: Vec::new() };\n    let n = std::env::args().count() as u64;\n    run(&mut state, n);\n    std::process::exit(state.items.len() as i32);\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "src/main.rs:7: small::run: calls <alloc::vec::Vec<u64>>::push\nsrc/main.rs:8: small::run: calls <alloc::vec::Vec<u64>>::push\n"
+    );
+}
+
+#[test]
+fn a_workspace_function_that_returns_into_a_panic_is_checked() {
+    let dir = scratch_lib(
+        "serve-then-panic",
+        "use std::convert::Infallible;\n\n#[inline(never)]\nfn serve(queue: &mut Vec<u64>, next: &mut dyn FnMut() -> Option<u64>) -> Result<Infallible, u32> {\n    loop {\n        let Some(job) = next() else { return Err(7) };\n        queue.push(job);\n    }\n}\n\n// noalloc:root\npub fn run(queue: &mut Vec<u64>, next: &mut dyn FnMut() -> Option<u64>) {\n    let Err(code) = serve(queue, next);\n    panic!(\"server stopped: {code}\");\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(
+        run.stdout
+            .contains("src/lib.rs:7: small::serve: calls <alloc::vec::Vec<u64>>::push"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn an_async_root_finds_its_body_through_any_signature() {
+    let lib = |signature: &str, call: &str| {
+        format!(
+            "use std::future::Future;\nuse std::pin::pin;\nuse std::task::{{Context, Poll, Waker}};\n\npub struct Wrap<const N: usize>(pub [u64; N]);\n\n// noalloc:root\n#[inline(never)]\n{signature} {{\n    v.push(1);\n    1\n}}\n\n#[inline(never)]\npub fn drive(v: &mut Vec<u64>) -> u64 {{\n    let mut cx = Context::from_waker(Waker::noop());\n    let mut fut = pin!({call});\n    loop {{\n        if let Poll::Ready(n) = fut.as_mut().poll(&mut cx) {{\n            return n;\n        }}\n    }}\n}}\n"
+        )
+    };
+    let cases = [
+        (
+            "async-generic",
+            "pub async fn handle<T>(\n    v: &mut Vec<u64>,\n    _t: T,\n) -> u64",
+            "handle(v, 3u8)",
+        ),
+        (
+            "async-braces",
+            "pub async fn handle(\n    v: &mut Vec<u64>,\n    _w: Wrap<{ 2 + 2 }>,\n) -> u64",
+            "handle(v, Wrap([0; 4]))",
+        ),
+        (
+            "async-raw",
+            "pub async fn r#try(\n    v: &mut Vec<u64>,\n) -> u64",
+            "r#try(v)",
+        ),
+    ];
+    for (name, signature, call) in cases {
+        let dir = scratch_lib(name, &lib(signature, call));
+        let run = noalloc(&dir, &[]);
+        assert_eq!(run.code, 1, "{name}: {}", run.stderr);
+        assert!(
+            run.stdout.contains("calls <alloc::vec::Vec<u64>>::push"),
+            "{name}: {}",
+            run.stdout
+        );
+    }
+}
+
+#[test]
+fn an_async_root_that_is_never_polled_cannot_run() {
+    let dir = scratch_lib(
+        "async-unpolled",
+        "// noalloc:root\n#[inline(never)]\npub async fn handle(v: &mut Vec<u64>) -> u64 {\n    v.push(1);\n    1\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(
+        run.stderr
+            .contains("src/lib.rs:3: this root has no compiled code"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_truncated_ir_file_or_record_stops_the_check() {
+    let dir = scratch("truncated");
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    let build = target_dir(&dir).join("noalloc");
+    let ir = files_ending(&build, ".ll")
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("small"))
+        })
+        .unwrap();
+    let text = std::fs::read_to_string(&ir).unwrap();
+    std::fs::write(&ir, &text[..text.len() / 2]).unwrap();
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+
+    std::fs::write(&ir, &text).unwrap();
+    let record = files_ending(&build, ".noalloc")
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("small"))
+        })
+        .unwrap();
+    let listed = std::fs::read_to_string(&record).unwrap();
+    let without_last: String = listed
+        .lines()
+        .take(listed.lines().count() - 1)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&record, without_last).unwrap();
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+}
+
+/// A binary with `allocator` as its global allocator and `handle` as its
+/// root.
+fn allocator_binary(name: &str, allocator: &str, handle: &str) -> PathBuf {
+    let dir = scratch(name);
+    std::fs::remove_file(dir.join("src/lib.rs")).unwrap();
+    write(
+        &dir,
+        "src/main.rs",
+        &format!(
+            "{allocator}\n\nfn main() {{\n    println!(\"{{}}\", handle(std::env::args().count() as u64));\n}}\n\n// noalloc:root\n#[inline(never)]\n{handle}\n"
+        ),
+    );
+    dir
+}
+
+#[test]
+fn an_allocator_inlined_without_calls_still_allocates() {
+    let dir = allocator_binary(
+        "bump-allocator",
+        "use std::alloc::{GlobalAlloc, Layout};\nuse std::sync::atomic::{AtomicUsize, Ordering};\n\nstruct Bump;\nstatic NEXT: AtomicUsize = AtomicUsize::new(0);\nstatic mut HEAP: [u8; 4096] = [0; 4096];\n\nunsafe impl GlobalAlloc for Bump {\n    #[inline]\n    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {\n        let at = NEXT.fetch_add(layout.size().next_multiple_of(16), Ordering::Relaxed);\n        unsafe { (&raw mut HEAP).cast::<u8>().add(at) }\n    }\n    unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}\n}\n\n#[global_allocator]\nstatic A: Bump = Bump;",
+        "fn handle(n: u64) -> u64 {\n    let b = std::hint::black_box(Box::new(n));\n    *b\n}",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(
+        run.stdout.starts_with("src/main.rs:27: small::handle:"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn the_allowlist_works_with_an_inlined_allocator() {
+    let dir = allocator_binary(
+        "allow-with-allocator",
+        "#[global_allocator]\nstatic A: std::alloc::System = std::alloc::System;",
+        "fn handle(n: u64) -> u64 {\n    let b = std::hint::black_box(Box::new(n));\n    *b\n}",
+    );
+    write(
+        &dir,
+        "allow.txt",
+        "measured: <alloc::boxed::Box<u64>>::new\n",
+    );
+    let run = noalloc(&dir, &["--allow", "allow.txt"]);
+    assert_eq!((run.code, run.stdout.as_str()), (0, ""), "{}", run.stderr);
+}

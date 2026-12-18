@@ -20,7 +20,7 @@ mod wrapper;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -133,7 +133,7 @@ fn check(args: &Args, out: &mut dyn Write, err: &mut dyn Write) -> Result<bool, 
             let pruned =
                 report::prune_baseline(&listed, &current, out).map_err(report::write_failed)?;
             if let Some((text, count)) = pruned.rewrite {
-                write_file(path, &text)?;
+                replace_file(path, &text)?;
                 tell(
                     err,
                     format_args!("pruned {count} lines from {}", path.display()),
@@ -197,7 +197,9 @@ fn compile(
         // starts on the target asked for, which is almost always the one
         // built, while cargo runs.
         let asked = options.target.as_deref();
-        let early_std = s.spawn(move || read_std(asked));
+        let expected_rustc = build::default_rustc();
+        let early = expected_rustc.clone();
+        let early_std = s.spawn(move || read_std(asked, Some(&early)));
         let built = build::build(options, ws)?;
         if built.ir_files.is_empty() {
             return Err("the build wrote no LLVM IR".into());
@@ -206,10 +208,16 @@ fn compile(
         let early_std = early_std
             .join()
             .map_err(|_| "a thread reading the standard library panicked".to_string())?;
-        let compiled = if built.target.as_deref() == asked {
+        // The build may have run another rustc, as a `build.rustc` setting
+        // can make it, whose standard library is its own.
+        let same_rustc = built
+            .rustc
+            .as_deref()
+            .is_none_or(|r| paths::canonical(r) == paths::canonical(&expected_rustc));
+        let compiled = if built.target.as_deref() == asked && same_rustc {
             early_std?
         } else {
-            read_std(built.target.as_deref())?
+            read_std(built.target.as_deref(), built.rustc.as_deref())?
         };
         let mut program = program::link(modules, compiled);
         program.classify(&|name| allow.allows(name));
@@ -223,11 +231,11 @@ fn compile(
     })
 }
 
-fn read_std(target: Option<&str>) -> Result<objects::ObjectCode, String> {
+fn read_std(target: Option<&str>, rustc: Option<&Path>) -> Result<objects::ObjectCode, String> {
     use std::io::Read;
     let mut compiled = objects::ObjectCode::default();
     let mut data = Vec::new();
-    for rlib in build::std_rlibs(target)? {
+    for rlib in build::std_rlibs(target, rustc)? {
         data.clear();
         File::open(&rlib)
             .and_then(|mut f| f.read_to_end(&mut data))
@@ -409,15 +417,24 @@ fn create_file(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn write_file(path: &Path, text: &str) -> Result<(), String> {
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+/// Replaces a file's text by writing a new file beside it and renaming it
+/// over, which replaces a link rather than writing through it.
+fn replace_file(path: &Path, text: &str) -> Result<(), String> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".noalloc-new");
+    let temporary = PathBuf::from(temporary);
+    if let Err(e) = std::fs::remove_file(&temporary)
+        && e.kind() != ErrorKind::NotFound
+    {
+        return Err(format!("{}: {e}", temporary.display()));
+    }
+    create_file(&temporary, text)?;
+    std::fs::rename(&temporary, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use std::io::ErrorKind;
 
     struct Broken;
 
@@ -463,6 +480,27 @@ mod tests {
         let file = dir.join("empty.ll");
         std::fs::write(&file, "").unwrap();
         assert!(parse_ir(&[file]).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_baseline_never_writes_through_a_link_or_over_a_file() {
+        let dir = std::env::temp_dir().join(format!("cargo-noalloc-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("noalloc.txt");
+        create_file(&path, "first").unwrap();
+        assert!(create_file(&path, "second").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let elsewhere = dir.join("elsewhere.txt");
+            std::fs::write(&elsewhere, "kept").unwrap();
+            let link = dir.join("link.txt");
+            symlink(&elsewhere, &link).unwrap();
+            replace_file(&link, "pruned").unwrap();
+            assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "kept");
+            assert_eq!(std::fs::read_to_string(&link).unwrap(), "pruned");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

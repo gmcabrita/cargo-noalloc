@@ -20,12 +20,8 @@ pub struct Program {
     pub nodes: Vec<Node>,
     /// The source frames of each module's locations.
     pub frames: Vec<Vec<Frame>>,
-    /// Nodes without IR that a declaration says never return, applied by
-    /// [`Program::classify`] unless they are the allocator.
-    declared_noreturn: Vec<NodeId>,
-    /// The allocator shims with IR, which a workspace `#[global_allocator]`
-    /// makes rustc define, and whose code it can inline anywhere.
-    allocator_functions: FxHashSet<Arc<str>>,
+    /// How many nodes linking made; nodes after them are roots' copies.
+    linked: usize,
 }
 
 /// A location's source frames, innermost first: a run of one module's
@@ -49,8 +45,8 @@ pub struct Node {
     pub sites: Vec<Site>,
     /// The source frames of every instruction of a function with IR.
     pub locations: Vec<Frames>,
-    /// The control flow of a function with IR, until
-    /// [`Program::classify`] has used it to find the doomed sites.
+    /// The control flow of a function with IR, which tells the doomed
+    /// sites of the code inlined into it.
     pub cfg: Option<Cfg<NodeId>>,
 }
 
@@ -77,6 +73,9 @@ pub enum Kind {
     Compiled,
     /// A symbol nothing defines.
     Missing,
+    /// A global symbol more than one module defines, which reaches each
+    /// definition.
+    Ambiguous,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +92,18 @@ impl Target {
         match self {
             Target::Call(n) | Target::Ref(n) => Some(n),
             Target::Indirect => None,
+        }
+    }
+}
+
+impl Site {
+    /// A call outside any function's control flow.
+    fn call(target: NodeId) -> Site {
+        Site {
+            target: Target::Call(target),
+            frames: Frames::default(),
+            block: crate::cfg::UNKNOWN,
+            doomed: false,
         }
     }
 }
@@ -120,18 +131,7 @@ pub fn link(modules: Vec<ir::Module>, compiled: ObjectCode) -> Program {
         l.connect_module(index, module, defined);
     }
     l.connect_compiled(compiled, &compiled_ids);
-    for (first, other) in std::mem::take(&mut l.duplicates) {
-        l.p.nodes[first].sites.push(Site {
-            target: Target::Call(other),
-            frames: Frames::default(),
-            block: crate::cfg::UNKNOWN,
-            doomed: false,
-        });
-    }
-    l.p.declared_noreturn = defined
-        .iter()
-        .flat_map(|d| d.noreturn.iter().copied())
-        .collect();
+    l.p.linked = l.p.nodes.len();
     l.p
 }
 
@@ -139,19 +139,14 @@ pub fn link(modules: Vec<ir::Module>, compiled: ObjectCode) -> Program {
 struct Linker {
     p: Program,
     globals: FxHashMap<Arc<str>, NodeId>,
-    /// Each later definition of a global, after the first one.
-    duplicates: Vec<(NodeId, NodeId)>,
 }
 
 /// A module's symbols, by [`Sym`], once resolved to nodes.
 struct Defined {
     ids: Vec<Option<NodeId>>,
-    /// The node of each function, or None for a global symbol an earlier
-    /// module defined.
-    functions: Vec<Option<NodeId>>,
-    globals: Vec<Option<NodeId>>,
-    /// Nodes without IR that a declaration says never return.
-    noreturn: Vec<NodeId>,
+    /// The node of each function and global the module defines.
+    functions: Vec<NodeId>,
+    globals: Vec<NodeId>,
 }
 
 impl Linker {
@@ -162,23 +157,30 @@ impl Linker {
         sym: Sym,
         local: bool,
         kind: Kind,
-    ) -> Option<NodeId> {
+    ) -> NodeId {
         let name = &names[sym as usize];
         let id = self.p.add(name.clone(), kind);
         if !local {
             // Two modules can define one global: two binaries or cdylibs
             // with the same exported name, or the instances of an inline
-            // function. Each module keeps its own; a call from elsewhere
-            // reaches the first, which then reaches the others.
-            match self.globals.get(name) {
-                Some(&first) => self.duplicates.push((first, id)),
+            // function. Each module keeps its own; a reference from
+            // elsewhere could mean any, so it reaches a node that calls all.
+            match self.globals.get(name).copied() {
+                Some(any) if self.p.nodes[any].kind == Kind::Ambiguous => {
+                    self.p.nodes[any].sites.push(Site::call(id));
+                }
+                Some(first) => {
+                    let any = self.p.add(name.clone(), Kind::Ambiguous);
+                    self.p.nodes[any].sites = vec![Site::call(first), Site::call(id)];
+                    self.globals.insert(name.clone(), any);
+                }
                 None => {
                     self.globals.insert(name.clone(), id);
                 }
             }
         }
         ids[sym as usize] = Some(id);
-        Some(id)
+        id
     }
 
     fn define_module(&mut self, m: &ir::Module) -> Defined {
@@ -186,9 +188,7 @@ impl Linker {
         let mut functions = Vec::with_capacity(m.functions.len());
         for f in &m.functions {
             let id = self.define(&m.names, &mut ids, f.name, f.local, Kind::Function);
-            if let Some(id) = id {
-                self.p.nodes[id].subprogram = f.subprogram.clone();
-            }
+            self.p.nodes[id].subprogram = f.subprogram.clone();
             functions.push(id);
         }
         let globals = m
@@ -200,7 +200,6 @@ impl Linker {
             ids,
             functions,
             globals,
-            noreturn: Vec::new(),
         }
     }
 
@@ -254,8 +253,7 @@ impl Linker {
         self.p.frames.push(std::mem::take(&mut m.frames));
         debug_assert_eq!(m.functions.len(), d.functions.len());
         debug_assert_eq!(m.globals.len(), d.globals.len());
-        for (f, id) in m.functions.into_iter().zip(&d.functions) {
-            let Some(id) = *id else { continue };
+        for (f, &id) in m.functions.into_iter().zip(&d.functions) {
             let sites = f
                 .sites
                 .into_iter()
@@ -280,8 +278,7 @@ impl Linker {
             node.locations = f.locations.into_iter().map(frames).collect();
             node.cfg = Some(cfg);
         }
-        for (g, id) in m.globals.iter().zip(&d.globals) {
-            let Some(id) = *id else { continue };
+        for (g, &id) in m.globals.iter().zip(&d.globals) {
             let sites = g
                 .refs
                 .iter()
@@ -293,14 +290,6 @@ impl Linker {
                 })
                 .collect();
             self.p.nodes[id].sites = sites;
-        }
-        for &sym in &m.noreturn_declarations {
-            let id = self.resolve(&m.names, &mut d.ids, sym);
-            // Only for code nowhere to be found: a declaration must not
-            // change what code with IR or object code does.
-            if self.p.nodes[id].kind == Kind::Missing {
-                d.noreturn.push(id);
-            }
         }
     }
 
@@ -349,28 +338,36 @@ impl Program {
     /// the same for the bodies it split off, such as an `async fn`'s state
     /// machine. None when the compiler left no code.
     pub fn root_at(&mut self, file: &str, root: &Root) -> Option<Vec<NodeId>> {
-        let (line, body) = (root.line, root.body);
+        let line = root.line;
         let mut found = self.functions_at(file, |f| f == line);
         let own = |f: &Frame| f.function_line == line && &*f.file == file;
         let copies = self.add_inlined_copies(&own, &found);
-        if line < body {
-            let split = self.split_off(file, root);
+        if root.is_async {
+            // An `async fn`'s code is its state machine; the function of
+            // its name only builds one. Without the state machine there is
+            // nothing to check.
+            let body = self.async_body(file, root);
+            if body.is_empty() {
+                return None;
+            }
             found.extend(
-                self.functions_at(file, |f| line < f && f <= body)
+                self.functions_at(file, |f| line <= f && f <= root.body)
                     .into_iter()
-                    .filter(|&n| split.contains(&self.nodes[n].symbol)),
+                    .filter(|&n| body.contains(&self.nodes[n].symbol)),
             );
-            let in_split = |f: &Frame| &*f.file == file && split.contains(&f.function);
-            found.extend(self.add_inlined_copies(&in_split, &found));
+            let in_body = |f: &Frame| &*f.file == file && body.contains(&f.function);
+            found.extend(self.add_inlined_copies(&in_body, &found));
         }
         found.extend(copies);
+        found.sort_unstable();
+        found.dedup();
         (!found.is_empty()).then_some(found)
     }
 
     /// The compiled functions of `file` whose source starts on a line
     /// that `at` accepts.
     fn functions_at(&self, file: &str, at: impl Fn(u32) -> bool) -> Vec<NodeId> {
-        self.nodes
+        self.nodes[..self.linked]
             .iter()
             .enumerate()
             .filter(|(_, n)| n.kind == Kind::Function)
@@ -383,11 +380,11 @@ impl Program {
             .collect()
     }
 
-    /// The symbols of the functions the compiler split off a root's body:
-    /// named as one of its closures, and starting after the signature's
-    /// first line, up to the body's `{`.
-    fn split_off(&self, file: &str, root: &Root) -> FxHashSet<Arc<str>> {
-        let in_signature = |line: u32, f: &str| line > root.line && line <= root.body && f == file;
+    /// The symbols of an `async fn` root's state machine: named as a
+    /// closure of the root, generic arguments aside, and starting from
+    /// the signature's first line through the body's `{`.
+    fn async_body(&self, file: &str, root: &Root) -> FxHashSet<Arc<str>> {
+        let in_signature = |line: u32, f: &str| root.line <= line && line <= root.body && f == file;
         let mut candidates: FxHashSet<&Arc<str>> = FxHashSet::default();
         candidates.extend(
             self.frames
@@ -397,7 +394,7 @@ impl Program {
                 .map(|f| &f.function),
         );
         candidates.extend(
-            self.nodes
+            self.nodes[..self.linked]
                 .iter()
                 .filter_map(|n| n.subprogram.as_ref())
                 .filter(|s| in_signature(s.line, &s.file))
@@ -407,7 +404,7 @@ impl Program {
         candidates
             .into_iter()
             .filter(|c| {
-                let name = names::display(c);
+                let name = without_generic_arguments(&names::display(c));
                 name.starts_with(&closure_of) || name.contains(&format!("::{closure_of}"))
             })
             .cloned()
@@ -443,7 +440,9 @@ impl Program {
         let mut sites = Vec::new();
         let mut locations = Vec::new();
         let mut first: Option<Frame> = None;
-        for (n, node) in self.nodes.iter().enumerate() {
+        // The functions linked, not the copies made for earlier roots, which
+        // would copy their copies.
+        for (n, node) in self.nodes[..self.linked].iter().enumerate() {
             if instances.contains(&n) {
                 continue;
             }
@@ -455,6 +454,7 @@ impl Program {
                     locations.push(up_to(loc, k));
                 }
             }
+            let copied = sites.len();
             for site in &node.sites {
                 let frames = self.frames(site.frames);
                 let Some(k) = frames.iter().position(starts_here) else {
@@ -466,6 +466,7 @@ impl Program {
                     ..site.clone()
                 });
             }
+            self.doom_copy(node, &mut sites[copied..], starts_here);
         }
         let first = first?;
         let id = self.add(first.function.clone(), Kind::Function);
@@ -478,6 +479,25 @@ impl Program {
         node.sites = sites;
         node.locations = locations;
         Some(id)
+    }
+
+    /// Finds which sites of a root's copy inlined into `host` only lead to
+    /// a panic or abort. The host's own panic paths are not the root's: a
+    /// block where the host's code runs again is where the root returned.
+    fn doom_copy(&self, host: &Node, copy: &mut [Site], starts_here: &dyn Fn(&Frame) -> bool) {
+        let Some(cfg) = &host.cfg else { return };
+        let mut returns = vec![false; cfg.blocks.len()];
+        for site in &host.sites {
+            if !self.frames(site.frames).iter().any(starts_here)
+                && let Some(r) = returns.get_mut(site.block as usize)
+            {
+                *r = true;
+            }
+        }
+        let doomed = cfg.doomed_except(|t| self.nodes[t].noreturn, |b| returns[b]);
+        for site in copy {
+            site.doomed = doomed.get(site.block as usize).copied().unwrap_or(false);
+        }
     }
 
     /// Reads what each node's name says about it, and which nodes without
@@ -510,29 +530,61 @@ impl Program {
                 });
             }
         });
-        // A declaration never makes the allocator divergent.
-        for &id in &self.declared_noreturn {
-            let node = &mut self.nodes[id];
-            node.noreturn |= !node.class.allocator;
-        }
-        self.allocator_functions = self
-            .nodes
-            .iter()
-            .filter(|n| n.kind == Kind::Function && n.class.allocator)
-            .map(|n| n.symbol.clone())
-            .collect();
+        self.call_inlined_allocators();
         self.settle_divergence();
     }
 
-    /// Where in a site's frames the allocator's inlined code ends: the
-    /// index of the frame of an allocator shim, if any.
-    pub fn allocator_frame(&self, frames: &[Frame]) -> Option<usize> {
-        if self.allocator_functions.is_empty() {
-            return None;
-        }
-        frames
+    /// Turns the allocator's code that the compiler inlined elsewhere into
+    /// calls to it. A workspace `#[global_allocator]` makes rustc define
+    /// the allocator shims with IR, which LLVM can inline anywhere; what
+    /// the shim's code calls is the allocator's business, and the code
+    /// around it allocates. A shim inlined without a call left in it, as
+    /// a bump allocator's, is a call at each place its code is.
+    fn call_inlined_allocators(&mut self) {
+        let shims: FxHashMap<Arc<str>, NodeId> = self.nodes[..self.linked]
             .iter()
-            .position(|f| self.allocator_functions.contains(&f.function))
+            .enumerate()
+            .filter(|(_, n)| n.kind == Kind::Function && n.class.allocator)
+            .map(|(i, n)| (n.symbol.clone(), i))
+            .collect();
+        if shims.is_empty() {
+            return;
+        }
+        let shim_in = |p: &Program, frames: Frames| {
+            let frames_of = p.frames(frames);
+            let k = frames_of
+                .iter()
+                .position(|f| shims.contains_key(&f.function))?;
+            let outside = Frames {
+                run: ir::Frames {
+                    start: frames.run.start + u32::try_from(k + 1).ok()?,
+                    len: frames.run.len - u32::try_from(k + 1).ok()?,
+                },
+                ..frames
+            };
+            Some((shims[&frames_of[k].function], outside))
+        };
+        for n in 0..self.linked {
+            let mut sites = std::mem::take(&mut self.nodes[n].sites);
+            for site in &mut sites {
+                if let Some((shim, outside)) = shim_in(self, site.frames) {
+                    site.target = Target::Call(shim);
+                    site.frames = outside;
+                }
+            }
+            let mut calls: Vec<(NodeId, Frames)> = self.nodes[n]
+                .locations
+                .iter()
+                .filter_map(|&loc| shim_in(self, loc))
+                .collect();
+            calls.sort_unstable_by_key(|&(shim, f)| (shim, f.module, f.run.start, f.run.len));
+            calls.dedup();
+            sites.extend(calls.into_iter().map(|(shim, frames)| Site {
+                frames,
+                ..Site::call(shim)
+            }));
+            self.nodes[n].sites = sites;
+        }
     }
 
     /// Finds which functions with IR never return because every path ends
@@ -576,7 +628,7 @@ impl Program {
         }
         for (node, diverges) in self.nodes.iter_mut().zip(&divergent) {
             node.noreturn = *diverges;
-            let Some(cfg) = node.cfg.take() else { continue };
+            let Some(cfg) = &node.cfg else { continue };
             let doomed = cfg.doomed(|t| divergent[t]);
             for site in &mut node.sites {
                 site.doomed = doomed.get(site.block as usize).copied().unwrap_or(false);
@@ -597,6 +649,30 @@ impl Program {
         });
         self.nodes.len() - 1
     }
+}
+
+/// A demangled path without its generic arguments: `a::f::<u8>::{closure#0}`
+/// as `a::f::{closure#0}`.
+fn without_generic_arguments(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut depth = 0u32;
+    let mut rest = name;
+    while !rest.is_empty() {
+        if depth == 0 && rest.starts_with("::<") {
+            depth = 1;
+            rest = &rest[3..];
+            continue;
+        }
+        let Some(c) = rest.chars().next() else { break };
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '<' if 0 < depth => depth += 1,
+            '>' if 0 < depth => depth -= 1,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -642,13 +718,110 @@ mod tests {
         let shared: Vec<NodeId> = (0..p.nodes.len())
             .filter(|&i| &*p.nodes[i].symbol == "shared")
             .collect();
-        assert_eq!(calls(&p, shared[0]), vec!["first", "shared"]);
-        assert_eq!(calls(&p, shared[1]), vec!["second"]);
+        let [a_shared, b_shared, any] = shared[..] else {
+            panic!("want two definitions and a node for either: {shared:?}");
+        };
+        assert_eq!(calls(&p, a_shared), vec!["first"]);
+        assert_eq!(calls(&p, b_shared), vec!["second"]);
+        assert_eq!(p.nodes[any].kind, Kind::Ambiguous);
+        let either: Vec<NodeId> = p.nodes[any]
+            .sites
+            .iter()
+            .filter_map(|s| s.target.node())
+            .collect();
+        assert_eq!(either, vec![a_shared, b_shared]);
         let b_calls = p.nodes[node(&p, "b")].sites[1].target.node();
-        assert_eq!(
-            b_calls,
-            Some(shared[1]),
-            "a module calls its own definition"
+        assert_eq!(b_calls, Some(b_shared), "a module calls its own definition");
+    }
+
+    #[test]
+    fn a_panicking_definition_does_not_hide_another_one() {
+        let panics = module(
+            "define void @shared() {\nstart:\n  call void @_ZN4core9panicking5panic17h0000000000000000E()\n  unreachable\n}\n",
+        );
+        let grows = module("define void @shared() {\nstart:\n  call void @grow()\n  ret void\n}\n");
+        let caller =
+            module("define void @caller() {\nstart:\n  call void @shared()\n  ret void\n}\n");
+        let mut p = link(vec![panics, grows, caller], ObjectCode::default());
+        p.classify(&|_| false);
+        let target = p.nodes[node(&p, "caller")].sites[0].target.node().unwrap();
+        assert_eq!(p.nodes[target].kind, Kind::Ambiguous);
+        assert!(!p.nodes[target].noreturn);
+        let reached: Vec<Vec<&str>> = p.nodes[target]
+            .sites
+            .iter()
+            .map(|s| calls(&p, s.target.node().unwrap()))
+            .collect();
+        assert_eq!(reached[1], vec!["grow"]);
+    }
+
+    #[test]
+    fn two_object_files_defining_a_global_keep_what_both_reference() {
+        let mut compiled = ObjectCode::default();
+        let global = |refs| objects::Node {
+            name: Arc::from("dup"),
+            global: true,
+            aliases: Vec::new(),
+            refs,
+        };
+        compiled.names = vec![Arc::from("one"), Arc::from("two")];
+        compiled.nodes = vec![
+            global(vec![objects::Ref::Name(0)]),
+            global(vec![objects::Ref::Name(1)]),
+        ];
+        let caller = module("define void @caller() {\nstart:\n  call void @dup()\n  ret void\n}\n");
+        let p = link(vec![caller], compiled);
+        assert_eq!(calls(&p, node(&p, "dup")), vec!["one", "two"]);
+    }
+
+    #[test]
+    fn a_root_inlined_without_calls_is_still_code() {
+        let ir = module(
+            "define i64 @caller(i64 %x) !dbg !10 {\nstart:\n  %y = add i64 %x, 1, !dbg !21\n  ret i64 %y\n}\n!1 = !DIFile(filename: \"/ws/lib.rs\", directory: \"\")\n!10 = distinct !DISubprogram(name: \"caller\", file: !1, line: 1, unit: !9)\n!11 = distinct !DISubprogram(name: \"root\", file: !1, line: 5, unit: !9)\n!20 = !DILocation(line: 2, scope: !10)\n!21 = !DILocation(line: 6, scope: !11, inlinedAt: !20)\n",
+        );
+        let mut p = link(vec![ir], ObjectCode::default());
+        p.classify(&|_| false);
+        let root = Root {
+            name: "root".into(),
+            line: 5,
+            body: 5,
+            is_async: false,
+        };
+        let found = p.root_at("/ws/lib.rs", &root).unwrap();
+        assert!(p.nodes[found[0]].sites.is_empty());
+        assert_eq!(p.nodes[found[0]].locations.len(), 1);
+    }
+
+    #[test]
+    fn an_async_body_is_found_by_name_and_place_alone() {
+        // `handle`'s state machine, a generic instance's, starts on the
+        // body's line; `other`'s closure there is not handle's.
+        let ir = module(
+            "define void @_RNCINvCsib5HXeAUJB_5small6handlehE0B4_() !dbg !11 {\nstart:\n  ret void\n}\ndefine void @_ZN5small5other28_$u7b$$u7b$closure$u7d$$u7d$17h0000000000000000E() !dbg !12 {\nstart:\n  ret void\n}\n!1 = !DIFile(filename: \"/ws/lib.rs\", directory: \"\")\n!11 = distinct !DISubprogram(name: \"{async_fn#0}\", linkageName: \"_RNCINvCsib5HXeAUJB_5small6handlehE0B4_\", file: !1, line: 4, unit: !9)\n!12 = distinct !DISubprogram(name: \"{closure#0}\", linkageName: \"_ZN5small5other28_$u7b$$u7b$closure$u7d$$u7d$17h0000000000000000E\", file: !1, line: 4, unit: !9)\n",
+        );
+        let mut p = link(vec![ir], ObjectCode::default());
+        p.classify(&|_| false);
+        let root = Root {
+            name: "handle".into(),
+            line: 2,
+            body: 4,
+            is_async: true,
+        };
+        let found = p.root_at("/ws/lib.rs", &root).unwrap();
+        let names: Vec<String> = found
+            .iter()
+            .map(|&n| names::display(&p.nodes[n].symbol))
+            .collect();
+        assert_eq!(names, vec!["small::handle::<u8>::{closure#0}"]);
+        assert!(
+            p.root_at(
+                "/ws/lib.rs",
+                &Root {
+                    name: "missing".into(),
+                    ..root
+                }
+            )
+            .is_none()
         );
     }
 
@@ -680,45 +853,39 @@ mod tests {
     }
 
     #[test]
-    fn a_declaration_makes_only_missing_code_divergent() {
-        let declares = module(
-            "define void @f() {\nstart:\n  call void @stop()\n  call void @__rust_alloc()\n  call void @g()\n  call void @compiled()\n  ret void\n}\ndeclare void @stop() #1\ndeclare void @__rust_alloc() #1\ndeclare void @g() #1\ndeclare void @compiled() #1\nattributes #1 = { noreturn }\n",
+    fn a_noreturn_declaration_proves_nothing() {
+        // An `extern "C" fn enter_loop() -> !` is declared `noreturn`, but
+        // may run forever rather than panic.
+        let ir = module(
+            "define void @f() {\nstart:\n  call void @enter_loop()\n  unreachable\n}\ndeclare void @enter_loop() #1\nattributes #1 = { noreturn }\n",
         );
-        let defines = module("define void @g() {\nstart:\n  ret void\n}\n");
-        let mut compiled = ObjectCode::default();
-        compiled.nodes = vec![objects::Node {
-            name: Arc::from("compiled"),
-            global: true,
-            aliases: Vec::new(),
-            refs: Vec::new(),
-        }];
-        let mut p = link(vec![declares, defines], compiled);
+        let mut p = link(vec![ir], ObjectCode::default());
         p.classify(&|_| false);
-        let noreturn: Vec<bool> = ["stop", "__rust_alloc", "g", "compiled"]
-            .iter()
-            .map(|s| p.nodes[node(&p, s)].noreturn)
-            .collect();
-        assert_eq!(noreturn, vec![true, false, false, false]);
+        assert!(!p.nodes[node(&p, "enter_loop")].noreturn);
+        assert!(!p.nodes[node(&p, "f")].noreturn);
+        assert!(!p.nodes[node(&p, "f")].sites[0].doomed);
     }
 
     #[test]
     fn a_function_diverges_only_if_every_path_panics() {
+        // `fails` panics; `outer` only calls it, two calls from the panic;
+        // `serves` loops; `root` may panic or serve.
         let ir = module(
-            "define void @fails() {\nstart:\n  call void @panic()\n  unreachable\n}\ndefine void @serves(i1 %c) {\nstart:\n  br label %loop\nloop:\n  call void @work()\n  br i1 %c, label %loop, label %out\nout:\n  call void @fails()\n  unreachable\n}\ndefine void @root(i1 %c) {\nstart:\n  br i1 %c, label %a, label %b\na:\n  call void @fails()\n  unreachable\nb:\n  call void @serves(i1 %c)\n  unreachable\n}\ndeclare void @panic() #1\ndeclare void @work()\nattributes #1 = { noreturn }\n",
+            "define void @root(i1 %c) {\nstart:\n  br i1 %c, label %a, label %b\na:\n  call void @outer()\n  unreachable\nb:\n  call void @serves(i1 %c)\n  unreachable\n}\ndefine void @outer() {\nstart:\n  call void @fails()\n  unreachable\n}\ndefine void @fails() {\nstart:\n  call void @_ZN4core9panicking5panic17h0000000000000000E()\n  unreachable, !dbg !1\n}\ndefine void @serves(i1 %c) {\nstart:\n  br label %loop\nloop:\n  call void @work()\n  br i1 %c, label %loop, label %out\nout:\n  call void @fails()\n  unreachable\n}\n",
         );
         let mut p = link(vec![ir], ObjectCode::default());
         p.classify(&|_| false);
-        let diverges: Vec<bool> = ["fails", "serves", "root"]
+        let diverges: Vec<bool> = ["fails", "outer", "serves", "root"]
             .iter()
             .map(|s| p.nodes[node(&p, s)].noreturn)
             .collect();
-        assert_eq!(diverges, vec![true, false, false]);
+        assert_eq!(diverges, vec![true, true, false, false]);
         let doomed: Vec<(&str, bool)> = p.nodes[node(&p, "root")]
             .sites
             .iter()
             .map(|s| (&*p.nodes[s.target.node().unwrap()].symbol, s.doomed))
             .collect();
-        assert_eq!(doomed, vec![("fails", true), ("serves", false)]);
+        assert_eq!(doomed, vec![("outer", true), ("serves", false)]);
     }
 
     #[test]
@@ -733,6 +900,7 @@ mod tests {
             name: "root".into(),
             line,
             body: line,
+            is_async: false,
         };
         let roots = p.root_at("/ws/lib.rs", &directive(5)).unwrap();
         assert_eq!(roots.len(), 1);

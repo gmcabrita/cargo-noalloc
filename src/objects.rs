@@ -69,10 +69,18 @@ impl ObjectCode {
         let mut to = Vec::new();
         for section in file.sections().filter(scanned) {
             let index = section.index();
+            let data = section.data().map_err(|e| e.to_string())?;
             for (offset, reloc) in section.relocations() {
                 let from = places.node_at(&mut self.nodes, index, offset);
                 to.clear();
-                self.targets(&mut places, &file, &section, offset, &reloc, macho, &mut to);
+                let at = Reloc {
+                    file: &file,
+                    data,
+                    address: section.address().wrapping_add(offset),
+                    offset,
+                    reloc: &reloc,
+                };
+                self.targets(&mut places, &at, macho, &mut to)?;
                 for &t in &to {
                     if t != Ref::Node(from) && !self.nodes[from].refs.contains(&t) {
                         self.nodes[from].refs.push(t);
@@ -133,77 +141,68 @@ impl ObjectCode {
     }
 
     /// What a relocation points to, if it is code or data, added to `to`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one relocation's context, used once"
-    )]
+    /// A symbol that cannot be read is an error: its edge would be lost.
     fn targets(
         &mut self,
         places: &mut Places,
-        file: &object::File,
-        source: &object::Section,
-        at: u64,
-        reloc: &Relocation,
+        at: &Reloc,
         macho: bool,
         to: &mut Vec<Ref>,
-    ) {
-        let si = match reloc.target() {
+    ) -> Result<(), String> {
+        let file = at.file;
+        let si = match at.reloc.target() {
             RelocationTarget::Symbol(si) => si,
             RelocationTarget::Section(target) => {
-                return self.in_section(places, file, source, at, reloc, target, to);
+                self.in_section(places, at, target, None, to);
+                return Ok(());
             }
-            RelocationTarget::Absolute | _ => return,
+            RelocationTarget::Absolute | _ => return Ok(()),
         };
         if let Some(&id) = places.by_symbol.get(&si) {
-            return to.push(Ref::Node(id));
+            to.push(Ref::Node(id));
+            return Ok(());
         }
-        let Ok(sym) = file.symbol_by_index(si) else {
-            return;
-        };
-        if sym.kind() == SymbolKind::Section {
-            if let Some(target) = sym.section_index() {
-                self.in_section(places, file, source, at, reloc, target, to);
+        let sym = file
+            .symbol_by_index(si)
+            .map_err(|e| format!("relocation symbol {}: {e}", si.0))?;
+        if let Some(section) = sym.section_index() {
+            // A section's symbol, such as Mach-O's `ltmp`, or a defined
+            // symbol without a node of its own: the code at its place.
+            let base = file.section_by_index(section).map_or(0, |s| s.address());
+            let offset = sym.address().saturating_sub(base);
+            if sym.kind() == SymbolKind::Section {
+                self.in_section(places, at, section, Some(offset), to);
+            } else {
+                to.push(Ref::Node(places.node_at(&mut self.nodes, section, offset)));
             }
-            return;
+            return Ok(());
         }
-        if !sym.is_undefined() {
-            // A defined symbol that has no node of its own, such as one
-            // whose name cannot be read: take the code at its place.
-            if let Some(section) = sym.section_index() {
-                let base = file.section_by_index(section).map_or(0, |s| s.address());
-                let at = sym.address().saturating_sub(base);
-                to.push(Ref::Node(places.node_at(&mut self.nodes, section, at)));
-            }
-            return;
-        }
-        if let Some(name) = sym.name().ok().filter(|n| !n.is_empty()) {
-            to.push(Ref::Name(self.name_id(normalize(name, macho))));
-        }
+        let name = sym
+            .name()
+            .ok()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("relocation symbol {} has no name", si.0))?;
+        to.push(Ref::Name(self.name_id(normalize(name, macho))));
+        Ok(())
     }
 
     /// The code a relocation relative to a section points to: the node at
     /// the place the relocation names, or every node in the section when
-    /// the place cannot be told.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one relocation's context, used once"
-    )]
+    /// the place cannot be told. `symbol` is where in the section the
+    /// symbol it names starts, for one that names a section's symbol.
     fn in_section(
         &mut self,
         places: &mut Places,
-        file: &object::File,
-        source: &object::Section,
-        at: u64,
-        reloc: &Relocation,
+        at: &Reloc,
         target: SectionIndex,
+        symbol: Option<u64>,
         to: &mut Vec<Ref>,
     ) {
-        match section_place(file, source, at, reloc, target) {
-            Place::At(offset) => {
-                to.push(Ref::Node(places.node_at(&mut self.nodes, target, offset)))
-            }
-            Place::Paired => {}
-            Place::Unknown => match places.by_section.get(&target) {
+        let section = at.file.section_by_index(target).ok();
+        let (address, size) = section.map_or((0, 0), |s| (s.address(), s.size()));
+        match place(at, address, symbol).filter(|&offset| offset < size.max(1)) {
+            Some(offset) => to.push(Ref::Node(places.node_at(&mut self.nodes, target, offset))),
+            None => match places.by_section.get(&target) {
                 Some(entries) => to.extend(entries.iter().map(|&(_, id)| Ref::Node(id))),
                 None => to.push(Ref::Node(places.node_at(&mut self.nodes, target, 0))),
             },
@@ -262,54 +261,51 @@ impl Places {
     }
 }
 
-/// Where a relocation relative to a section points in it.
-#[derive(Debug, PartialEq, Eq)]
-enum Place {
-    At(u64),
-    /// The first of a pair that the second resolves, as an arm64 `adrp`
-    /// is by the `add` or load after it.
-    Paired,
-    Unknown,
+/// One relocation, with the bytes and address of its section.
+struct Reloc<'a, 'data> {
+    file: &'a object::File<'data>,
+    data: &'a [u8],
+    /// The address of the relocated bytes.
+    address: u64,
+    /// Their offset in the section.
+    offset: u64,
+    reloc: &'a Relocation,
 }
 
-/// Where in its target section a relocation points. An explicit addend
-/// gives the offset; an implicit one is in the bytes it relocates, as on
-/// Mach-O and COFF, and is decoded by format and relocation type.
-fn section_place(
-    file: &object::File,
-    source: &object::Section,
-    at: u64,
-    reloc: &Relocation,
-    target: SectionIndex,
-) -> Place {
-    if !reloc.has_implicit_addend() {
-        return Place::At(explicit_offset(file, reloc));
+impl Reloc<'_, '_> {
+    /// The value stored in the relocated bytes, as wide as the field.
+    fn stored(&self) -> Option<u64> {
+        let bytes = self.data.get(usize::try_from(self.offset).ok()?..)?;
+        match self.reloc.size() {
+            32 => read_u32(bytes).map(u64::from),
+            64 => read_u64(bytes),
+            _ => None,
+        }
     }
-    let (Ok(data), Ok(target)) = (source.data(), file.section_by_index(target)) else {
-        return Place::Unknown;
-    };
-    let Some(bytes) = usize::try_from(at).ok().and_then(|at| data.get(at..)) else {
-        return Place::Unknown;
-    };
-    // The address of the relocated bytes; for arm64, of the instruction.
-    let here = source.address().wrapping_add(at);
-    let address = match (reloc.flags(), file.architecture()) {
-        (RelocationFlags::Coff { typ }, arch) => return coff_offset(typ, arch, bytes),
-        (RelocationFlags::MachO { r_type, .. }, Architecture::X86_64) => {
-            macho_x86_64_address(r_type, bytes, here)
-        }
-        (RelocationFlags::MachO { r_type, .. }, Architecture::Aarch64) => {
-            match macho_arm64_address(r_type, data, at, here) {
-                Some(Place::At(address)) => Some(address),
-                Some(place) => return place,
-                None => None,
-            }
-        }
+}
+
+/// Where in its target section, at `section_address`, a relocation
+/// relative to the section points. `symbol` is where the section's symbol
+/// it names starts, when it names one rather than the section. An
+/// explicit addend gives the offset; an implicit one is in the bytes it
+/// relocates, as on Mach-O and COFF, and is decoded by format and type.
+/// None when that cannot be told.
+fn place(at: &Reloc, section_address: u64, symbol: Option<u64>) -> Option<u64> {
+    let base = symbol.unwrap_or(0);
+    if !at.reloc.has_implicit_addend() {
+        return base.checked_add(explicit_offset(at.file, at.reloc));
+    }
+    match (at.reloc.flags(), at.file.architecture()) {
+        (RelocationFlags::Coff { typ }, arch) => base.checked_add(coff_offset(typ, arch, at)?),
+        (RelocationFlags::MachO { r_type, .. }, arch) => match symbol {
+            // An external relocation, to a section's symbol: the stored
+            // value, or for arm64 code the addend object reads, is the
+            // distance from it.
+            Some(base) => base.checked_add(macho_addend(r_type, arch, at)?),
+            // A local relocation: the stored value is an address.
+            None => macho_local_address(r_type, arch, at)?.checked_sub(section_address),
+        },
         _ => None,
-    };
-    match address.and_then(|a| a.checked_sub(target.address())) {
-        Some(offset) => Place::At(offset),
-        None => Place::Unknown,
     }
 }
 
@@ -333,131 +329,84 @@ fn explicit_offset(file: &object::File, reloc: &Relocation) -> u64 {
     u64::try_from(addend).unwrap_or(0)
 }
 
-/// For COFF, the stored value is the offset from the section's start.
-/// Relocation types mean different things on each machine.
-fn coff_offset(typ: object::pe::RelocationType, arch: Architecture, bytes: &[u8]) -> Place {
+/// For COFF, the stored value is the offset from the symbol. Relocation
+/// types mean different things on each machine.
+fn coff_offset(typ: object::pe::RelocationType, arch: Architecture, at: &Reloc) -> Option<u64> {
     use object::pe;
-    let offset = match arch {
-        Architecture::X86_64 => match typ {
-            pe::IMAGE_REL_AMD64_ADDR64 => read_u64(bytes),
-            pe::IMAGE_REL_AMD64_ADDR32
-            | pe::IMAGE_REL_AMD64_ADDR32NB
-            | pe::IMAGE_REL_AMD64_REL32
-            | pe::IMAGE_REL_AMD64_REL32_1
-            | pe::IMAGE_REL_AMD64_REL32_2
-            | pe::IMAGE_REL_AMD64_REL32_3
-            | pe::IMAGE_REL_AMD64_REL32_4
-            | pe::IMAGE_REL_AMD64_REL32_5 => read_u32(bytes).map(u64::from),
-            _ => None,
-        },
-        Architecture::Aarch64 => match typ {
-            pe::IMAGE_REL_ARM64_ADDR64 => read_u64(bytes),
-            pe::IMAGE_REL_ARM64_ADDR32 | pe::IMAGE_REL_ARM64_ADDR32NB => {
-                read_u32(bytes).map(u64::from)
-            }
-            _ => None,
-        },
+    let known = match arch {
+        Architecture::X86_64 => matches!(
+            typ,
+            pe::IMAGE_REL_AMD64_ADDR64
+                | pe::IMAGE_REL_AMD64_ADDR32
+                | pe::IMAGE_REL_AMD64_ADDR32NB
+                | pe::IMAGE_REL_AMD64_REL32
+                | pe::IMAGE_REL_AMD64_REL32_1
+                | pe::IMAGE_REL_AMD64_REL32_2
+                | pe::IMAGE_REL_AMD64_REL32_3
+                | pe::IMAGE_REL_AMD64_REL32_4
+                | pe::IMAGE_REL_AMD64_REL32_5
+        ),
+        Architecture::Aarch64 => matches!(
+            typ,
+            pe::IMAGE_REL_ARM64_ADDR64 | pe::IMAGE_REL_ARM64_ADDR32 | pe::IMAGE_REL_ARM64_ADDR32NB
+        ),
         // Other machines' types are not decoded: the place is unknown.
-        Architecture::Unknown | Architecture::I386 | Architecture::Arm | _ => None,
+        Architecture::Unknown | Architecture::I386 | Architecture::Arm | _ => false,
     };
-    offset.map_or(Place::Unknown, Place::At)
+    if known { at.stored() } else { None }
 }
 
-/// For x86-64 Mach-O, an absolute pointer holds the address; a
-/// PC-relative field holds the distance from the end of the instruction,
-/// which ends that many bytes after the field.
-fn macho_x86_64_address(
+/// The distance from a Mach-O section's symbol an external relocation
+/// points to. A PC-relative x86-64 field also counts the bytes of the
+/// instruction after it.
+fn macho_addend(
     r_type: object::macho::RelocationType,
-    bytes: &[u8],
-    here: u64,
+    arch: Architecture,
+    at: &Reloc,
 ) -> Option<u64> {
     use object::macho;
-    let after_field = match r_type {
-        macho::X86_64_RELOC_UNSIGNED => return read_u64(bytes),
-        macho::X86_64_RELOC_SIGNED | macho::X86_64_RELOC_BRANCH => 4,
-        macho::X86_64_RELOC_SIGNED_1 => 5,
-        macho::X86_64_RELOC_SIGNED_2 => 6,
-        macho::X86_64_RELOC_SIGNED_4 => 8,
-        _ => return None,
-    };
-    let distance = i64::from(i32::from_le_bytes(bytes.get(..4)?.try_into().ok()?));
-    here.checked_add(after_field)?.checked_add_signed(distance)
-}
-
-/// For arm64 Mach-O, an absolute pointer holds the address. An address
-/// built by `adrp` and an `add` or load is decoded from the two
-/// instructions at the second's relocation, so the first's is `Paired`.
-fn macho_arm64_address(
-    r_type: object::macho::RelocationType,
-    data: &[u8],
-    at: u64,
-    here: u64,
-) -> Option<Place> {
-    use object::macho;
-    let at = usize::try_from(at).ok()?;
-    match r_type {
-        macho::ARM64_RELOC_UNSIGNED => read_u64(data.get(at..)?).map(Place::At),
-        macho::ARM64_RELOC_PAGE21 => Some(Place::Paired),
-        macho::ARM64_RELOC_PAGEOFF12 => {
-            let insn = read_u32(data.get(at..)?)?;
-            let (base, low) = page_offset(insn)?;
-            let page = preceding_adrp(data, at, here, base)?;
-            Some(Place::At(page + low))
+    match (arch, r_type) {
+        // Type 0 is an absolute pointer on x86-64 and arm64 alike.
+        (_, macho::X86_64_RELOC_UNSIGNED) => at.stored(),
+        (Architecture::X86_64, macho::X86_64_RELOC_SIGNED | macho::X86_64_RELOC_BRANCH) => {
+            signed(at, 0)
         }
-        macho::ARM64_RELOC_BRANCH26 => {
-            let insn = read_u32(data.get(at..)?)?;
-            let words = i64::from(((insn & 0x03ff_ffff) << 6).cast_signed() >> 6);
-            here.checked_add_signed(words * 4).map(Place::At)
-        }
+        (Architecture::X86_64, macho::X86_64_RELOC_SIGNED_1) => signed(at, 1),
+        (Architecture::X86_64, macho::X86_64_RELOC_SIGNED_2) => signed(at, 2),
+        (Architecture::X86_64, macho::X86_64_RELOC_SIGNED_4) => signed(at, 4),
+        (Architecture::Aarch64, _) => u64::try_from(at.reloc.addend()).ok(),
         _ => None,
     }
 }
 
-/// Instructions to look back for the `adrp` an `add` or load pairs with.
-const ADRP_DISTANCE_MAX: usize = 16;
-
-/// The page the `adrp` before `at` loads into register `base`.
-fn preceding_adrp(data: &[u8], at: usize, here: u64, base: u32) -> Option<u64> {
-    (1..=ADRP_DISTANCE_MAX).find_map(|back| {
-        let from = at.checked_sub(back * 4)?;
-        let insn = read_u32(data.get(from..)?)?;
-        let pc = here.checked_sub(u64::try_from(back * 4).ok()?)?;
-        adrp_page(insn, pc)
-            .filter(|&(rd, _)| rd == base)
-            .map(|(_, page)| page)
-    })
+/// A stored 32-bit displacement, plus the instruction bytes after it.
+fn signed(at: &Reloc, after: u64) -> Option<u64> {
+    let bytes = at.data.get(usize::try_from(at.offset).ok()?..)?;
+    let distance = i64::from(i32::from_le_bytes(bytes.get(..4)?.try_into().ok()?));
+    after.checked_add_signed(distance)
 }
 
-/// For an `adrp`, its destination register and the page it loads.
-fn adrp_page(insn: u32, pc: u64) -> Option<(u32, u64)> {
-    if insn & 0x9f00_0000 != 0x9000_0000 {
-        return None;
-    }
-    let pages = ((insn >> 5) & 0x7_ffff) << 2 | ((insn >> 29) & 0x3);
-    let pages = i64::from((pages << 11).cast_signed() >> 11);
-    let page = (pc & !0xfff).checked_add_signed(pages << 12)?;
-    Some((insn & 0x1f, page))
-}
-
-/// For an `add` of an immediate, or a load or store at an unsigned
-/// offset, its base register and the low bits of the address it forms.
-fn page_offset(insn: u32) -> Option<(u32, u64)> {
-    let base = (insn >> 5) & 0x1f;
-    let imm12 = u64::from((insn >> 10) & 0xfff);
-    if insn & 0x7f80_0000 == 0x1100_0000 {
-        return Some((base, imm12));
-    }
-    if insn & 0x3b00_0000 == 0x3900_0000 {
-        let size = insn >> 30;
-        let vector = insn & 0x0400_0000 != 0;
-        let scale = if vector && size == 0 && insn & 0x0080_0000 != 0 {
-            4
-        } else {
-            size
-        };
-        return Some((base, imm12 << scale));
-    }
-    None
+/// The address a local Mach-O relocation holds: an absolute pointer's
+/// value, or for x86-64 the end of the instruction plus its displacement.
+fn macho_local_address(
+    r_type: object::macho::RelocationType,
+    arch: Architecture,
+    at: &Reloc,
+) -> Option<u64> {
+    use object::macho;
+    let after_field = match (arch, r_type) {
+        (_, macho::X86_64_RELOC_UNSIGNED) => return at.stored(),
+        (Architecture::X86_64, macho::X86_64_RELOC_SIGNED | macho::X86_64_RELOC_BRANCH) => 4,
+        (Architecture::X86_64, macho::X86_64_RELOC_SIGNED_1) => 5,
+        (Architecture::X86_64, macho::X86_64_RELOC_SIGNED_2) => 6,
+        (Architecture::X86_64, macho::X86_64_RELOC_SIGNED_4) => 8,
+        _ => return None,
+    };
+    let bytes = at.data.get(usize::try_from(at.offset).ok()?..)?;
+    let distance = i64::from(i32::from_le_bytes(bytes.get(..4)?.try_into().ok()?));
+    at.address
+        .checked_add(after_field)?
+        .checked_add_signed(distance)
 }
 
 fn read_u32(bytes: &[u8]) -> Option<u32> {
@@ -489,11 +438,17 @@ fn scanned(section: &object::Section) -> bool {
     if !code_or_data {
         return false;
     }
+    // Unwind tables, debug info, and embedded bitcode point at every
+    // function without calling any. Matched whole: an ELF function's own
+    // section is named after it, `.text.<symbol>`.
     let name = section.name().unwrap_or("");
-    !(name.contains("eh_frame")
-        || name.contains("compact_unwind")
-        || name.contains("debug")
-        || name.contains("llvmbc"))
+    let skipped = matches!(
+        name,
+        ".eh_frame" | "__eh_frame" | "__compact_unwind" | ".llvmbc" | ".llvmcmd" | "__bitcode"
+    ) || [".debug_", "__debug_", ".zdebug_", ".debug$"]
+        .iter()
+        .any(|p| name.starts_with(p));
+    !skipped
 }
 
 #[cfg(test)]
@@ -600,52 +555,38 @@ mod tests {
     }
 
     #[test]
-    fn decodes_arm64_addresses() {
-        let adrp = |rd: u32, pages: u32| 0x9000_0000 | (pages & 3) << 29 | (pages >> 2) << 5 | rd;
-        assert_eq!(adrp_page(adrp(1, 3), 0x1234), Some((1, 0x4000)));
-        let add = 0x9100_0000 | 0x123 << 10 | 1 << 5 | 1;
-        assert_eq!(page_offset(add), Some((1, 0x123)));
-        let load_x0 = 0xf940_0000 | 1 << 10 | 1 << 5;
-        assert_eq!(
-            page_offset(load_x0),
-            Some((1, 8)),
-            "a 64-bit load scales by 8"
-        );
-        assert_eq!(page_offset(0xd503_201f), None, "a nop forms no address");
-
-        // `adrp x1` two instructions before the `add x1, x1, #0x10`.
-        let mut code = Vec::new();
-        for insn in [
-            adrp(1, 1),
-            0xd503_201f,
-            0x9100_0000 | 0x10 << 10 | 1 << 5 | 1,
-        ] {
-            code.extend_from_slice(&u32::to_le_bytes(insn));
-        }
-        let pageoff = object::macho::ARM64_RELOC_PAGEOFF12;
-        assert_eq!(
-            macho_arm64_address(pageoff, &code, 8, 0x2008),
-            Some(Place::At(0x3010))
-        );
-        let page = object::macho::ARM64_RELOC_PAGE21;
-        assert_eq!(
-            macho_arm64_address(page, &code, 0, 0x2000),
-            Some(Place::Paired)
-        );
+    fn follows_local_mach_o_relocations_to_the_symbol_they_point_at() {
+        // Assembled by clang from the `.s` file beside it: `f` loads, and
+        // `table` holds a 32-bit pointer to, a label 8 bytes into
+        // `__const`, which is `second`.
+        let bytes = include_bytes!("../tests/fixtures/objects/macho-x86_64-local.o");
+        let mut code = ObjectCode::default();
+        code.add_object(bytes).unwrap();
+        assert_eq!(refs(&code, "f"), vec!["second"]);
+        assert_eq!(refs(&code, "table"), vec!["second"]);
+        assert_eq!(refs(&code, "second"), vec!["undefined malloc"]);
     }
 
     #[test]
-    fn decodes_x86_64_mach_o_displacements() {
-        let signed = object::macho::X86_64_RELOC_SIGNED;
-        assert_eq!(
-            macho_x86_64_address(signed, &16i32.to_le_bytes(), 0x100),
-            Some(0x114)
+    fn reads_a_function_section_whose_name_says_debug() {
+        let mut obj =
+            write::Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+        let text = obj.add_section(
+            Vec::new(),
+            b".text.escape_debug".to_vec(),
+            SectionKind::Text,
         );
-        let signed_4 = object::macho::X86_64_RELOC_SIGNED_4;
-        assert_eq!(
-            macho_x86_64_address(signed_4, &(-8i32).to_le_bytes(), 0x100),
-            Some(0x100)
-        );
+        obj.append_section_data(text, &[0x90; 8], 1);
+        obj.add_symbol(symbol(
+            "escape_debug",
+            SymbolSection::Section(text),
+            SymbolScope::Linkage,
+        ));
+        let g = obj.add_symbol(symbol("g", SymbolSection::Undefined, SymbolScope::Unknown));
+        obj.add_relocation(text, relative(1, g, -4)).unwrap();
+        let mut code = ObjectCode::default();
+        code.add_object(&obj.write().unwrap()).unwrap();
+        assert_eq!(refs(&code, "escape_debug"), vec!["undefined g"]);
     }
 
     #[test]
@@ -667,6 +608,14 @@ mod tests {
         code.add_object(&obj.write().unwrap()).unwrap();
         assert_eq!(&*code.nodes[0].name, "f");
         assert!(code.nodes[0].global);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn reading_any_bytes_never_panics(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..512)) {
+            let _object = ObjectCode::default().add_object(&bytes);
+            let _archive = ObjectCode::default().add_archive(&bytes);
+        }
     }
 
     #[test]

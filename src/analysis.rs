@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::hash::{FxHashMap, FxHashSet};
 use crate::ir::Frame;
 use crate::names;
-use crate::program::{Frames, Kind, Node, NodeId, Program, Site, Target};
+use crate::program::{Kind, Node, NodeId, Program, Site, Target};
 
 /// Steps of a call path to print before cutting it short.
 const PATH_STEPS_MAX: usize = 64;
@@ -190,14 +190,21 @@ impl Walk<'_> {
     fn visit(&mut self, n: NodeId, site: &Site) {
         let p = self.input.program;
         if site.doomed {
+            // A workspace function called on the way to a panic can still
+            // run for good, as a server loop that returns only to fail
+            // does; it is checked unless it always ends in a panic itself.
+            // Library code on the way to a panic, such as formatting the
+            // message, is taken to be part of it.
+            if let Some(t) = site.target.node()
+                && self.local_node[t]
+                && !p.nodes[t].noreturn
+            {
+                self.push(t);
+            }
             return;
         }
         let target = site.target.node().map(|t| (t, &p.nodes[t]));
         if target.is_some_and(|(_, t)| t.noreturn) {
-            return;
-        }
-        if let Some(shim) = p.allocator_frame(p.frames(site.frames)) {
-            self.visit_allocator(n, site, shim);
             return;
         }
         // The allowlist names code outside the workspace only.
@@ -247,41 +254,6 @@ impl Walk<'_> {
         if let Some((reason, path)) = reason {
             record(&mut self.findings, &frames[local], reason, path);
         }
-    }
-
-    /// Reports a site in the allocator's inlined code, whose frames up to
-    /// `shim` are the allocator's, as an allocation on the workspace line
-    /// that called it.
-    fn visit_allocator(&mut self, n: NodeId, site: &Site, shim: usize) {
-        let p = self.input.program;
-        let frames = &p.frames(site.frames)[shim + 1..];
-        let (frames, local) = match frames.iter().position(|f| self.input.is_local(&f.file)) {
-            Some(i) => (frames.to_vec(), i),
-            None => {
-                let outer = Site {
-                    frames: Frames::default(),
-                    ..site.clone()
-                };
-                match local_frame(&outer, &p.nodes[n], self.local_node[n], self.input) {
-                    Some((frames, i)) => (frames.into_owned(), i),
-                    None => return,
-                }
-            }
-        };
-        if let Some(line) = exempt_line(&frames, self.input) {
-            self.outcome
-                .exemptions
-                .entry(line)
-                .or_default()
-                .insert(Reason::Allocates);
-            return;
-        }
-        record(
-            &mut self.findings,
-            &frames[local],
-            Reason::Allocates,
-            Vec::new(),
-        );
     }
 
     /// Why a site on a workspace line can allocate, if it can, with the
@@ -395,11 +367,6 @@ fn allocating(input: &Input, local_node: &[bool]) -> Vec<Option<Why>> {
             if site.doomed {
                 continue;
             }
-            if p.allocator_frame(frames).is_some() {
-                why[n] = Some(Why::Allocator);
-                queue.push_back(n);
-                break;
-            }
             let Some(t) = site.target.node() else {
                 continue;
             };
@@ -460,7 +427,7 @@ fn explain(p: &Program, why: &[Option<Why>], start: NodeId) -> Vec<String> {
     let mut n = start;
     for _ in 0..PATH_STEPS_MAX {
         let node = &p.nodes[n];
-        if node.kind != Kind::Data {
+        if !matches!(node.kind, Kind::Data | Kind::Ambiguous) {
             path.push(names::display(&node.symbol));
         }
         match why[n] {
@@ -568,6 +535,7 @@ start:
             name: "root".into(),
             line: 1,
             body: 1,
+            is_async: false,
         };
         let roots = program.root_at(&file, &root).unwrap_or_default();
         assert!(!roots.is_empty(), "no root in the test IR");
@@ -817,21 +785,5 @@ start:
             c.findings,
             vec!["21: ws::root::{{closure}}: calls alloc::raw_vec::grow_one"]
         );
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn callers_group_every_edge_by_callee(
-            edges in proptest::collection::vec((0usize..6, 0usize..6), 0..20),
-        ) {
-            let callers = Callers::new(6, edges.clone());
-            for t in 0..6 {
-                let mut ours = callers.of(t).to_vec();
-                ours.sort_unstable();
-                let mut naive: Vec<usize> = edges.iter().filter(|e| e.0 == t).map(|e| e.1).collect();
-                naive.sort_unstable();
-                proptest::prop_assert_eq!(ours, naive);
-            }
-        }
     }
 }

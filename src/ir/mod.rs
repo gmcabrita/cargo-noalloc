@@ -1,9 +1,9 @@
 //! A reader for the textual LLVM IR rustc writes with `--emit=llvm-ir`.
 //!
 //! It keeps only what the check needs: each function's calls and the
-//! symbols it references, the inlined source frames of each, whether a
-//! call sits on a path that can only end in a panic or abort, and the
-//! symbols global constants such as vtables point to.
+//! symbols it references, the inlined source frames of each, the control
+//! flow that tells which calls sit on a path that can only end in a panic
+//! or abort, and the symbols global constants such as vtables point to.
 
 mod lex;
 mod metadata;
@@ -11,10 +11,10 @@ mod metadata;
 use std::sync::Arc;
 
 use crate::cfg::{self, Cfg, Ending, Gate};
-use crate::hash::{FxHashMap, FxHashSet};
+use crate::hash::FxHashMap;
 use lex::{
-    after_params, attribute_groups, block_label, contains, find_callee, first_global_name,
-    global_refs, labels, metadata_ref, opcode, strip_assignment,
+    after_params, block_label, contains, find_callee, first_global_name, global_refs, labels,
+    metadata_ref, opcode, strip_assignment,
 };
 use metadata::Metadata;
 
@@ -29,8 +29,6 @@ pub struct Module {
     pub frames: Vec<Frame>,
     pub functions: Vec<Function>,
     pub globals: Vec<Global>,
-    /// Symbols the module declares `noreturn` and does not define.
-    pub noreturn_declarations: Vec<Sym>,
 }
 
 #[derive(Debug)]
@@ -106,19 +104,16 @@ pub struct Subprogram {
 pub fn parse(text: &str) -> Result<Module, String> {
     let mut p = Parser {
         meta: Metadata::default(),
-        noreturn_groups: FxHashSet::default(),
         names: Vec::new(),
         ids: FxHashMap::default(),
         body: Body::default(),
         pending: Vec::new(),
         sites: Vec::new(),
         pending_locations: Vec::new(),
-        declarations: Vec::new(),
     };
     let mut globals = Vec::new();
-    // One pass over the text. Metadata and attribute groups come after the
-    // code that refers to them, so frames and `noreturn` are resolved at
-    // the end.
+    // One pass over the text. Metadata comes after the code that refers
+    // to it, so frames are resolved at the end.
     let mut lines: Lines = text.lines().enumerate().peekable();
     while let Some((i, line)) = lines.next() {
         if line.starts_with('!') {
@@ -128,18 +123,8 @@ pub fn parse(text: &str) -> Result<Module, String> {
                 .map_err(|e| format!("line {}: {e}", i + 1))?;
         } else if line.starts_with("define ") {
             p.function(i + 1, line, &mut lines)?;
-        } else if line.starts_with("declare ") {
-            if let Some(name) = first_global_name(line) {
-                let sym = p.sym(name);
-                p.declarations.push((sym, after_params(line)));
-            }
         } else if line.starts_with('@') {
             globals.extend(p.global(line));
-        } else if let Some(group) = line.strip_prefix("attributes #")
-            && let Some((number, body)) = group.split_once('{')
-            && body.split_ascii_whitespace().any(|w| w == "noreturn")
-        {
-            p.noreturn_groups.extend(lex::leading_number(number));
         }
     }
     Ok(p.finish(globals))
@@ -168,7 +153,6 @@ struct RawSite {
 
 struct Parser<'a> {
     meta: Metadata<'a>,
-    noreturn_groups: FxHashSet<u32>,
     names: Vec<Arc<str>>,
     ids: FxHashMap<&'a str, Sym>,
     /// Scratch space for the function being read, reused for each.
@@ -176,8 +160,6 @@ struct Parser<'a> {
     pending: Vec<Pending<'a>>,
     sites: Vec<RawSite>,
     pending_locations: Vec<u32>,
-    /// Each declaration, with what follows its parameter list.
-    declarations: Vec<(Sym, &'a str)>,
 }
 
 /// The function being read. Its lists are reused for each function.
@@ -304,26 +286,12 @@ impl<'a> Parser<'a> {
                 cfg: f.cfg,
             });
         }
-        let noreturn_declarations = self
-            .declarations
-            .iter()
-            .filter(|(_, attributes)| self.is_noreturn(attributes))
-            .map(|&(sym, _)| sym)
-            .collect();
         Module {
             names: self.names,
             frames: self.meta.into_frames(),
             functions,
             globals,
-            noreturn_declarations,
         }
-    }
-
-    /// Whether attributes, inline or by group, say a declared function
-    /// never returns.
-    fn is_noreturn(&self, attributes: &str) -> bool {
-        contains(attributes, " noreturn ")
-            || attribute_groups(attributes).any(|g| self.noreturn_groups.contains(&g))
     }
 
     /// Adds an instruction, given as its lines, to the last block.
@@ -595,13 +563,12 @@ attributes #9 = { cold noreturn nounwind }
     }
 
     /// Each site of a function as `call name`, `ref name`, or `indirect`,
-    /// with whether it is doomed when the functions the module declares
-    /// `noreturn` diverge.
+    /// with whether it is doomed when the functions named `panic` diverge.
     fn sites(m: &Module, f: usize) -> Vec<(String, bool)> {
         let function = &m.functions[f];
         let doomed = function
             .cfg
-            .doomed(|sym| m.noreturn_declarations.contains(&sym));
+            .doomed(|sym| &*m.names[sym as usize] == "panic");
         function
             .sites
             .iter()
@@ -678,18 +645,12 @@ attributes #9 = { cold noreturn nounwind }
     }
 
     #[test]
-    fn reads_globals_and_noreturn_declarations() {
+    fn reads_globals() {
         let m = module();
         let vtable = &m.globals[0];
         assert!(vtable.local);
         let refs: Vec<&str> = vtable.refs.iter().map(|&r| &*m.names[r as usize]).collect();
         assert_eq!(refs, vec!["drop", "write_str"]);
-        let noreturn: Vec<&str> = m
-            .noreturn_declarations
-            .iter()
-            .map(|&n| &*m.names[n as usize])
-            .collect();
-        assert_eq!(noreturn, vec!["panic"]);
     }
 
     #[test]
@@ -766,6 +727,41 @@ attributes #9 = { cold noreturn nounwind }
             &*frames[0].function, "",
             "a scope that never reaches a function has none"
         );
+    }
+
+    #[test]
+    fn an_unreachable_is_a_panic_after_a_trap_but_not_after_a_call_it_cannot_follow() {
+        let m = parse(
+            "define void @f(i1 %c, ptr %p) {\nstart:\n  switch i1 %c, label %trap [\n    i1 0, label %asm\n    i1 1, label %pointer\n  ]\ntrap:\n  call void @g()\n  call void @llvm.trap()\n  unreachable, !dbg !1\nasm:\n  call void @h()\n  call void asm sideeffect \"ud2\", \"\"()\n  unreachable\npointer:\n  call void @i()\n  call void %p()\n  unreachable\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            sites(&m, 0),
+            strs(&[
+                ("call g", true),
+                ("call h", false),
+                ("call i", false),
+                ("indirect", false)
+            ])
+        );
+    }
+
+    #[test]
+    fn a_declared_global_is_not_a_definition() {
+        let m =
+            parse("@a = external global ptr\n@b = extern_weak global ptr\n@c = global ptr @a\n")
+                .unwrap();
+        let defined: Vec<&str> = m
+            .globals
+            .iter()
+            .map(|g| &*m.names[g.name as usize])
+            .collect();
+        assert_eq!(defined, vec!["c"]);
+    }
+
+    #[test]
+    fn rejects_a_metadata_id_beyond_the_text() {
+        assert!(parse("!999999 = !DIFile(filename: \"/a.rs\", directory: \"\")\n").is_err());
     }
 
     #[test]
