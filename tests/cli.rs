@@ -21,6 +21,9 @@ fn noalloc(dir: &Path, args: &[&str]) -> Run {
         .env("CARGO", env!("CARGO"))
         .env("CARGO_TARGET_DIR", target_dir(dir))
         .env_remove("RUSTC_WRAPPER")
+        // CI's Rust setup action exports `deny`, which fails scratch crates
+        // that warn on purpose, such as an unused parameter.
+        .env_remove("CARGO_BUILD_WARNINGS")
         .output()
         .expect("running cargo-noalloc");
     Run {
