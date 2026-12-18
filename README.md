@@ -81,15 +81,20 @@ flowchart LR
   `__rust_alloc_zeroed`, `__rust_realloc`, or C's `malloc` family. Your
   dependencies are read from their IR. The standard library comes
   precompiled, so it is read from the relocations of its object files.
-- A call is skipped when every path from it ends in `unreachable` or in
-  unwinding, which is how a panic or abort looks in IR. So
-  `assert!(x, "{}", format!(..))`, `expect`, and index checks pass.
+- A call is skipped when every path from it ends in a panic or abort:
+  in unwinding, or in a call to a function that diverges, which is one
+  whose every path does the same. So `assert!(x, "{}", format!(..))`,
+  `expect`, and index checks pass. A `-> !` function that loops forever,
+  such as an event loop, does not diverge this way, and is checked.
 - Passing a function or vtable counts as calling it. Writing into a
   `String` through `write!` passes `String`'s `fmt::Write` vtable, whose
   methods grow the string, so it is reported.
-- A root that rustc only inlined into its callers is checked through those
-  inlined copies. A generic root is checked through each instance the
-  workspace compiles, and is an error when there is none.
+- A root is checked through each instance the workspace compiles and
+  each copy rustc inlined into other functions, so a generic root is
+  checked for every type it is used with. An `async fn` root is checked
+  through its body, which rustc compiles as a separate function.
+- A `#[global_allocator]` in the workspace is the allocator: what reaches
+  it is reported where it was called, not inside the allocator.
 
 `--report` prints the call path behind each finding:
 
@@ -173,14 +178,18 @@ root and use `/` on every platform.
 ### What it builds
 
 The check builds with the profile's optimization level, line tables for debug
-info, and no LTO, since rustc's IR is not what runs after LTO. It only sees
-that one build: your target, features, and the inlining LLVM chose for it.
-Cross-crate inlining with LTO can remove allocations the check still reports.
+info, and no LTO, since rustc's IR is not what runs after LTO. Asking rustc
+for IR makes it use one codegen unit unless the profile sets
+`codegen-units`, so inlining can differ from the normal build's. The check
+only sees that one build: your target, features, and the inlining LLVM
+chose for it. Cross-crate inlining with LTO can remove allocations the check
+still reports.
 
 It builds through its own `RUSTC_WRAPPER`, so a wrapper you set, such as
-`sccache`, is not used for this build. A tool that restores a crate from a
-cache without running rustc leaves no IR for it, and the check then stops
-with an error that names the crate. The standard library is read for the
+`sccache`, is not used for this build. The wrapper records each compile's
+IR files, so a tool that restores a crate from a cache without running
+rustc, or a file that goes missing, stops the check with an error that
+names the crate. The standard library is read for the
 target the build compiled for, including one set by `build.target` in
 `.cargo/config.toml`; a build for more than one target stops with an error.
 

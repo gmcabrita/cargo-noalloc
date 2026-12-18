@@ -211,8 +211,20 @@ mod tests {
 
     #[test]
     fn keeps_the_options_it_manages_out_of_the_build_arguments() {
-        assert!(parse_strs(&["--", "--target", "x86_64-unknown-linux-gnu"]).is_err());
-        assert!(parse_strs(&["--", "--profile=dev"]).is_err());
+        for option in [
+            "--target",
+            "--profile",
+            "--release",
+            "--manifest-path",
+            "--target-dir",
+            "--message-format",
+        ] {
+            assert!(parse_strs(&["--", option, "x"]).is_err(), "{option}");
+            assert!(
+                parse_strs(&["--", &format!("{option}=x")]).is_err(),
+                "{option}="
+            );
+        }
         assert!(parse_strs(&["--", "-r"]).is_err());
         assert!(parse_strs(&["--", "--target-dirx"]).is_ok());
     }
@@ -226,7 +238,16 @@ mod tests {
             Ok(Command::Check(a)) => a,
             other => panic!("want a check, got {other:?}"),
         };
-        assert_eq!(a.baseline, Baseline::Check(PathBuf::from(path)));
+        assert_eq!(a.baseline, Baseline::Check(PathBuf::from(path.clone())));
+        let mut flag = OsString::from("--report");
+        flag.push(&path);
+        for args in [
+            vec!["--target".into(), path.clone()],
+            vec!["--profile".into(), path.clone()],
+            vec![flag],
+        ] {
+            assert!(parse(args).is_err());
+        }
     }
 
     #[test]

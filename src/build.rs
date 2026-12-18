@@ -16,12 +16,7 @@ use serde_json::Value;
 
 use crate::hash::FxHashMap;
 use crate::paths::canonical;
-
-/// Set in the environment of the wrapper so it knows to act as one.
-pub const WRAPPER_ENV: &str = "CARGO_NOALLOC_WRAPPER";
-
-/// Added to a compile's stem for the file that records its target.
-const TARGET_SUFFIX: &str = ".noalloc-target";
+use crate::wrapper::{Record, WRAPPER_ENV};
 
 pub struct Workspace {
     pub root: PathBuf,
@@ -107,43 +102,52 @@ pub fn build(options: &Options, ws: &Workspace) -> Result<Output, String> {
         }
     }
 
-    let mut ir_files = Vec::new();
-    let mut targets = Vec::new();
+    let mut records = Vec::with_capacity(stems.len());
     for (crate_name, stem) in &stems {
-        let files = ir_files_for(stem);
-        if files.is_empty() {
+        let record = Record::read(stem).ok_or_else(|| missing_ir(crate_name, &target_dir))?;
+        let files = record.ir_files(stem);
+        if files.is_empty() || !files.iter().all(|f| f.exists()) {
             return Err(missing_ir(crate_name, &target_dir));
         }
-        ir_files.extend(files);
-        let target = std::fs::read_to_string(target_file(stem)).map_err(|_| {
-            format!(
-                "crate `{crate_name}` was built by another version of cargo-noalloc; delete {} and run again",
-                target_dir.display()
-            )
-        })?;
-        if !targets.contains(&target) {
-            targets.push(target);
-        }
+        records.push((record.target, files));
     }
+    let target = build_target(records.iter().map(|(t, _)| t.as_deref()))?;
+    let mut ir_files: Vec<PathBuf> = records
+        .into_iter()
+        .filter(|(t, _)| *t == target)
+        .flat_map(|(_, files)| files)
+        .collect();
     ir_files.sort();
     ir_files.dedup();
-    let target = match targets.as_slice() {
-        [] => options.target.clone(),
-        [t] if t.is_empty() => None,
-        [t] => Some(t.clone()),
-        _ => {
-            return Err(format!(
-                "the build compiled for more than one target ({}); check one at a time with --target",
-                targets.join(", ")
-            ));
-        }
-    };
-    Ok(Output { ir_files, target })
+    Ok(Output {
+        ir_files,
+        target: target.or_else(|| options.target.clone()),
+    })
+}
+
+/// The target a build compiled the program for, from the target of each
+/// crate. A build for a target also compiles the dependencies of build
+/// scripts and proc macros, for the host, which run inside the build and
+/// are left out. None for a build for the host.
+fn build_target<'a>(
+    targets: impl Iterator<Item = Option<&'a str>>,
+) -> Result<Option<String>, String> {
+    let mut found: Vec<&str> = targets.flatten().collect();
+    found.sort_unstable();
+    found.dedup();
+    match found.as_slice() {
+        [] => Ok(None),
+        [t] => Ok(Some((*t).to_string())),
+        _ => Err(format!(
+            "the build compiled for more than one target ({}); check one at a time with --target",
+            found.join(", ")
+        )),
+    }
 }
 
 fn missing_ir(crate_name: &str, target_dir: &Path) -> String {
     format!(
-        "found no LLVM IR for crate `{crate_name}`; a build cache may have restored it without running rustc. Delete {} and run again",
+        "found no complete LLVM IR for crate `{crate_name}`; a build cache may have restored it without running rustc, or another version of cargo-noalloc built it. Delete {} and run again",
         target_dir.display()
     )
 }
@@ -236,34 +240,6 @@ fn hashed_library_stem(path: &Path, crate_name: &str) -> Option<PathBuf> {
     Some(path.with_file_name(stem))
 }
 
-fn target_file(stem: &Path) -> PathBuf {
-    let mut path = stem.as_os_str().to_owned();
-    path.push(TARGET_SUFFIX);
-    PathBuf::from(path)
-}
-
-/// The IR files of one compile: `name-hash.ll`, or one per codegen unit.
-fn ir_files_for(stem: &Path) -> Vec<PathBuf> {
-    let (Some(dir), Some(prefix)) = (stem.parent(), stem.file_name().and_then(OsStr::to_str))
-    else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            let Some(name) = p.file_name().and_then(OsStr::to_str) else {
-                return false;
-            };
-            name.strip_prefix(prefix)
-                .is_some_and(|rest| rest == ".ll" || rest.starts_with('.') && rest.ends_with(".ll"))
-        })
-        .collect()
-}
-
 /// Every compile under the target directory that wrote IR, by crate name.
 fn ir_index(target_dir: &Path) -> FxHashMap<String, Vec<PathBuf>> {
     let mut index: FxHashMap<String, Vec<PathBuf>> = FxHashMap::default();
@@ -343,7 +319,13 @@ fn same_file(a: &Path, b: &Path) -> bool {
             return true;
         }
     }
-    ma.len() == mb.len() && std::fs::read(a).ok() == std::fs::read(b).ok()
+    if ma.len() != mb.len() {
+        return false;
+    }
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// The standard library's rlibs for a target.
@@ -382,216 +364,23 @@ pub fn std_rlibs(target: Option<&str>) -> Result<Vec<PathBuf>, String> {
     Ok(rlibs)
 }
 
-/// Runs rustc for cargo, adding `--emit=llvm-ir` to each compile of a
-/// crate that ends up in the program, and recording its target.
-pub fn wrap(args: Vec<OsString>) -> i32 {
-    let Some((rustc, args)) = args.split_first() else {
-        eprintln!("cargo-noalloc: wrapper run without rustc");
-        return 2;
-    };
-    let mut cmd = Command::new(rustc);
-    cmd.args(args);
-    if let Some(compile) = compile(args) {
-        if let Err(e) = prepare(&compile) {
-            eprintln!("cargo-noalloc: {e}");
-            return 2;
-        }
-        cmd.arg("--emit=llvm-ir");
-    }
-    match cmd.status() {
-        Ok(s) => s.code().unwrap_or(1),
-        Err(e) => {
-            eprintln!("cargo-noalloc: running {}: {e}", rustc.to_string_lossy());
-            2
-        }
-    }
-}
-
-/// Deletes the IR of the crate's last compile, which would otherwise mix
-/// with this one's, and records the target of this one.
-fn prepare(compile: &Compile) -> Result<(), String> {
-    for old in ir_files_for(&compile.stem) {
-        if let Err(e) = std::fs::remove_file(&old)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(format!("removing {}: {e}", old.display()));
-        }
-    }
-    let file = target_file(&compile.stem);
-    std::fs::write(&file, compile.target.as_deref().unwrap_or(""))
-        .map_err(|e| format!("writing {}: {e}", file.display()))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Compile {
-    /// Where rustc writes its outputs: `out-dir/crate-name` plus cargo's
-    /// extra filename.
-    stem: PathBuf,
-    target: Option<String>,
-}
-
-/// A compile that produces code, as opposed to a query such as `-vV` or
-/// a proc macro, which runs inside the compiler.
-fn compile(args: &[OsString]) -> Option<Compile> {
-    let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
-    let value = |flag: &str| -> Option<&str> {
-        args.iter().enumerate().find_map(|(i, a)| {
-            if *a == flag {
-                args.get(i + 1).copied()
-            } else {
-                a.strip_prefix(flag).and_then(|r| r.strip_prefix('='))
-            }
-        })
-    };
-    let crate_name = value("--crate-name")?;
-    if value("--crate-type") == Some("proc-macro") || !args.iter().any(|a| a.starts_with("--emit"))
-    {
-        return None;
-    }
-    let out_dir = value("--out-dir")?;
-    let extra = args
-        .iter()
-        .enumerate()
-        .find_map(|(i, a)| {
-            let c = if *a == "-C" {
-                args.get(i + 1).copied()?
-            } else {
-                a.strip_prefix("-C")?
-            };
-            c.strip_prefix("extra-filename=")
-        })
-        .unwrap_or("");
-    Some(Compile {
-        stem: Path::new(out_dir).join(format!("{crate_name}{extra}")),
-        target: value("--target").map(str::to_string),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn os(args: &[&str]) -> Vec<OsString> {
-        args.iter().map(OsString::from).collect()
-    }
-
     #[test]
-    fn names_a_compiles_outputs_and_target() {
-        let args = os(&[
-            "--crate-name",
-            "demo",
-            "--edition=2024",
-            "--emit=dep-info,metadata,link",
-            "-C",
-            "extra-filename=-0a1b",
-            "--out-dir",
-            "/t/out",
-            "--target",
-            "x86_64-pc-windows-msvc",
-        ]);
+    fn a_target_build_leaves_out_what_runs_on_the_host() {
+        let host = |targets: &[Option<&str>]| build_target(targets.iter().copied());
+        assert_eq!(host(&[None, None]), Ok(None));
         assert_eq!(
-            compile(&args),
-            Some(Compile {
-                stem: PathBuf::from("/t/out/demo-0a1b"),
-                target: Some("x86_64-pc-windows-msvc".into()),
-            })
+            host(&[
+                None,
+                Some("x86_64-pc-windows-msvc"),
+                Some("x86_64-pc-windows-msvc")
+            ]),
+            Ok(Some("x86_64-pc-windows-msvc".into()))
         );
-    }
-
-    /// A fresh directory for one test.
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("cargo-noalloc-{}", std::process::id()))
-            .join(name);
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
-        }
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn a_compile_replaces_its_last_ir_and_records_its_target() {
-        let dir = scratch("prepare");
-        for old in ["demo-0a1b.ll", "demo-0a1b.demo.abc-cgu.0.ll"] {
-            std::fs::write(dir.join(old), "old").unwrap();
-        }
-        let other = dir.join("demo-0a1b2.ll");
-        std::fs::write(&other, "another compile").unwrap();
-        let stem = dir.join("demo-0a1b");
-        prepare(&Compile {
-            stem: stem.clone(),
-            target: Some("x86_64-pc-windows-msvc".into()),
-        })
-        .unwrap();
-        assert!(ir_files_for(&stem).is_empty());
-        assert!(other.exists());
-        let target = std::fs::read_to_string(target_file(&stem)).unwrap();
-        assert_eq!(target, "x86_64-pc-windows-msvc");
-    }
-
-    /// Runs the wrapper around a stand-in for rustc that records its
-    /// arguments and exits with `code`.
-    #[cfg(unix)]
-    fn wrap_fake_rustc(dir: &Path, args: &[&str], code: i32) -> (i32, String) {
-        use std::os::unix::fs::PermissionsExt;
-        let rustc = dir.join("rustc");
-        let log = dir.join("args");
-        std::fs::write(
-            &rustc,
-            format!(
-                "#!/bin/sh\necho \"$@\" > '{}'\nexit {code}\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut all = vec![rustc.into_os_string()];
-        all.extend(args.iter().map(OsString::from));
-        let status = wrap(all);
-        (status, std::fs::read_to_string(log).unwrap_or_default())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_wrapper_asks_rustc_for_ir_and_passes_its_exit_code_on() {
-        let dir = scratch("wrap");
-        let out = dir.display().to_string();
-        let (code, args) = wrap_fake_rustc(
-            &dir,
-            &["--crate-name", "demo", "--emit=link", "--out-dir", &out],
-            3,
-        );
-        assert_eq!(code, 3);
-        assert!(args.trim_end().ends_with("--emit=llvm-ir"), "{args}");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("demo.noalloc-target")).unwrap(),
-            ""
-        );
-
-        let (code, args) = wrap_fake_rustc(&dir, &["-vV"], 0);
-        assert_eq!(code, 0);
-        assert_eq!(args.trim_end(), "-vV");
-    }
-
-    #[test]
-    fn the_wrapper_needs_rustc() {
-        assert_eq!(wrap(Vec::new()), 2);
-    }
-
-    #[test]
-    fn leaves_proc_macros_and_queries_alone() {
-        let proc_macro = os(&[
-            "--crate-name",
-            "derive",
-            "--crate-type",
-            "proc-macro",
-            "--emit=link",
-            "--out-dir",
-            "/t",
-        ]);
-        assert_eq!(compile(&proc_macro), None);
-        assert_eq!(compile(&os(&["-vV"])), None);
+        assert!(host(&[Some("a"), Some("b")]).is_err());
     }
 
     #[test]

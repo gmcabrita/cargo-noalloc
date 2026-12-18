@@ -143,20 +143,21 @@ pub fn print_exemptions(
     Ok(failed)
 }
 
-/// Source lines, read once per file.
+/// Source files, each read and split into lines once.
 #[derive(Default)]
 struct Sources {
-    files: FxHashMap<String, String>,
+    files: FxHashMap<String, Vec<String>>,
 }
 
 impl Sources {
     /// The text of a line, or nothing for a line that is not in the file.
     fn line(&mut self, file: &str, line: u32) -> &str {
-        let text = self
-            .files
-            .entry(file.to_string())
-            .or_insert_with(|| std::fs::read_to_string(file).unwrap_or_default());
+        let lines = self.files.entry(file.to_string()).or_insert_with(|| {
+            std::fs::read_to_string(file)
+                .map(|t| t.lines().map(String::from).collect())
+                .unwrap_or_default()
+        });
         let index = usize::try_from(line).ok().and_then(|l| l.checked_sub(1));
-        index.and_then(|i| text.lines().nth(i)).unwrap_or("")
+        index.and_then(|i| lines.get(i)).map_or("", String::as_str)
     }
 }

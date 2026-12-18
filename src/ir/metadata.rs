@@ -60,15 +60,20 @@ pub struct Metadata<'a> {
 }
 
 impl<'a> Metadata<'a> {
-    /// Reads a `!N = ...` line.
-    pub fn add(&mut self, line: &'a str) {
+    /// Reads a `!N = ...` line. Ids count up from 0, so one beyond
+    /// `ids_max` is malformed, and would size the node table.
+    pub fn add(&mut self, line: &'a str, ids_max: usize) -> Result<(), String> {
         if let Some((id, node)) = node(line) {
             let at = id as usize;
+            if at > ids_max {
+                return Err(format!("metadata id !{id} is out of range"));
+            }
             if at >= self.nodes.len() {
                 self.nodes.resize_with(at + 1, || None);
             }
             self.nodes[at] = Some(node);
         }
+        Ok(())
     }
 
     fn node(&self, id: u32) -> Option<&Node<'a>> {
@@ -359,7 +364,7 @@ mod tests {
             "!5 = !DILocation(line: 6, scope: !4)",
         ];
         let mut meta = Metadata::default();
-        lines.into_iter().for_each(|l| meta.add(l));
+        lines.into_iter().for_each(|l| meta.add(l, 100).unwrap());
         let frames = meta.frames(Some(5));
         let frame = &meta.slice(frames)[0];
         assert_eq!(
@@ -374,6 +379,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_an_id_beyond_the_input() {
+        let mut meta = Metadata::default();
+        assert!(
+            meta.add(
+                "!4294967295 = !DIFile(filename: \"/a.rs\", directory: \"\")",
+                100
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn stops_at_a_cycle_of_inlined_locations() {
         let lines = [
             "!1 = !DIFile(filename: \"/a.rs\", directory: \"\")",
@@ -381,7 +398,7 @@ mod tests {
             "!5 = !DILocation(line: 6, scope: !3, inlinedAt: !5)",
         ];
         let mut meta = Metadata::default();
-        lines.into_iter().for_each(|l| meta.add(l));
+        lines.into_iter().for_each(|l| meta.add(l, 100).unwrap());
         assert_eq!(meta.frames(Some(5)).len as usize, INLINE_DEPTH_MAX);
     }
 }

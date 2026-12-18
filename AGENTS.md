@@ -21,10 +21,10 @@ These rules need judgment, so no lint checks them.
   names what was missing, as `compile` in `src/lib.rs` does when it finds
   no allocator and `build::build` does for a crate without IR. When code
   cannot be read, take it to allocate, as a missing Rust function does.
-- **Keep the functional core pure.** `ir`, `objects`, `program`,
+- **Keep the functional core pure.** `ir`, `cfg`, `objects`, `program`,
   `analysis`, `directives`, `allowlist`, `baseline`, `cli`, `names`, and
-  `hash` take data and return data. Only `build`, `paths`, `report`, and
-  `lib.rs` run processes, read files, or write output.
+  `hash` take data and return data. Only `build`, `wrapper`, `paths`,
+  `report`, and `lib.rs` run processes, read files, or write output.
 - **Bound every loop that follows data.** A walk along metadata or a call
   path stops at a named limit, such as `INLINE_DEPTH_MAX` in
   `src/ir/metadata.rs` and `PATH_STEPS_MAX` in `src/analysis.rs`, so

@@ -28,7 +28,9 @@ pub struct Input<'a> {
     pub local_files: &'a FxHashSet<Arc<str>>,
     /// Lines whose allocations, and whatever they call, are allowed.
     pub exempt: &'a FxHashSet<Line>,
-    /// Functions outside the workspace to take as allocating nothing.
+    /// Functions outside the workspace to take as allocating nothing,
+    /// for frames the compiler inlined. The same predicate classified the
+    /// program's nodes as allowed.
     pub allowed: &'a dyn Fn(&str) -> bool,
 }
 
@@ -103,7 +105,10 @@ pub fn check(input: &Input) -> Outcome {
         .nodes
         .iter()
         .map(|n| {
+            // A workspace `#[global_allocator]` makes rustc define the
+            // allocator shims in the workspace; they stay the allocator.
             n.kind == Kind::Function
+                && !n.class.allocator
                 && n.subprogram
                     .as_ref()
                     .is_some_and(|s| input.is_local(&s.file))
@@ -157,8 +162,10 @@ impl Walk<'_> {
         allowed
     }
 
+    /// Queues a node to walk. The allocator's own code is not the
+    /// workspace's to check, even when the workspace defines it.
     fn push(&mut self, n: NodeId) {
-        if !self.seen[n] {
+        if !self.seen[n] && !self.input.program.nodes[n].class.allocator {
             self.seen[n] = true;
             self.queue.push_back(n);
         }
@@ -188,8 +195,14 @@ impl Walk<'_> {
         if target.is_some_and(|(_, t)| t.noreturn) {
             return;
         }
-        if let Some((_, tn)) = target
+        if let Some(shim) = p.allocator_frame(p.frames(site.frames)) {
+            self.visit_allocator(n, site, shim);
+            return;
+        }
+        // The allowlist names code outside the workspace only.
+        if let Some((t, tn)) = target
             && tn.class.allowed
+            && !self.local_node[t]
         {
             self.outcome.allowed_used.insert(names::display(&tn.symbol));
             return;
@@ -233,6 +246,41 @@ impl Walk<'_> {
         if let Some((reason, path)) = reason {
             record(&mut self.findings, &frames[local], reason, path);
         }
+    }
+
+    /// Reports a site in the allocator's inlined code, whose frames up to
+    /// `shim` are the allocator's, as an allocation on the workspace line
+    /// that called it.
+    fn visit_allocator(&mut self, n: NodeId, site: &Site, shim: usize) {
+        let p = self.input.program;
+        let frames = &p.frames(site.frames)[shim + 1..];
+        let (frames, local) = match frames.iter().position(|f| self.input.is_local(&f.file)) {
+            Some(i) => (frames.to_vec(), i),
+            None => {
+                let outer = Site {
+                    frames: crate::program::Frames::default(),
+                    ..site.clone()
+                };
+                match local_frame(&outer, &p.nodes[n], self.local_node[n], self.input) {
+                    Some((frames, i)) => (frames.into_owned(), i),
+                    None => return,
+                }
+            }
+        };
+        if let Some(line) = exempt_line(&frames, self.input) {
+            self.outcome
+                .exemptions
+                .entry(line)
+                .or_default()
+                .insert(Reason::Allocates);
+            return;
+        }
+        record(
+            &mut self.findings,
+            &frames[local],
+            Reason::Allocates,
+            Vec::new(),
+        );
     }
 
     /// Why a site on a workspace line can allocate, if it can, with the
@@ -342,14 +390,19 @@ fn allocating(input: &Input, local_node: &[bool]) -> Vec<Option<Why>> {
             continue;
         }
         for site in &node.sites {
+            let frames = p.frames(site.frames);
+            if site.doomed {
+                continue;
+            }
+            if p.allocator_frame(frames).is_some() {
+                why[n] = Some(Why::Allocator);
+                queue.push_back(n);
+                break;
+            }
             let Some(t) = site.target.node() else {
                 continue;
             };
-            if site.doomed
-                || p.frames(site.frames)
-                    .iter()
-                    .any(|f| input.is_local(&f.file))
-            {
+            if frames.iter().any(|f| input.is_local(&f.file)) {
                 continue;
             }
             edges.push((t, n));
@@ -510,7 +563,12 @@ start:
         let allowed = |name: &str| allow.contains(&name);
         program.classify(&allowed);
         let file: Arc<str> = Arc::from("/ws/lib.rs");
-        let roots = program.functions_at(&file, 1);
+        let root = crate::directives::Root {
+            name: "root".into(),
+            line: 1,
+            body: 1,
+        };
+        let roots = program.root_at(&file, &root).unwrap_or_default();
         assert!(!roots.is_empty(), "no root in the test IR");
         let exempt: FxHashSet<Line> = exempt.iter().map(|&l| (file.clone(), l)).collect();
         let local_files: FxHashSet<Arc<str>> = [file].into_iter().collect();
@@ -652,6 +710,47 @@ start:
                 vec!["missing::code".to_string(), "(no code found)".to_string()]
             )]
         );
+    }
+
+    #[test]
+    fn cuts_a_long_call_path_short() {
+        let steps = PATH_STEPS_MAX + 5;
+        let mut body = String::from(
+            "define void @_ZN2ws4root17h0000000000000000E() !dbg !10 {\nstart:\n  call void @step0(), !dbg !20\n  ret void\n}\n",
+        );
+        for i in 0..steps {
+            let next = if i + 1 == steps {
+                "__rust_alloc".to_string()
+            } else {
+                format!("step{}", i + 1)
+            };
+            body.push_str(&format!(
+                "define void @step{i}() {{\nstart:\n  call void @{next}()\n  ret void\n}}\n"
+            ));
+        }
+        let outcome = check_ir_outcome(&body, &[], &[]);
+        let path = outcome.findings[0].reasons.values().next().unwrap();
+        assert_eq!(path.len(), PATH_STEPS_MAX + 1);
+        assert_eq!(path.last().map(String::as_str), Some("…"));
+    }
+
+    #[test]
+    fn a_line_is_named_after_its_first_instance_whatever_the_order() {
+        // Two instances of a generic function both allocate on line 2.
+        let ir = |first: &str, second: &str| {
+            format!(
+                "define void @{first}(ptr %v) !dbg !30 {{\nstart:\n  call void @_ZN5alloc7raw_vec8grow_one17h0000000000000000E(ptr %v), !dbg !40\n  ret void\n}}\ndefine void @{second}(ptr %v) !dbg !31 {{\nstart:\n  call void @_ZN5alloc7raw_vec8grow_one17h0000000000000000E(ptr %v), !dbg !41\n  ret void\n}}\n!30 = distinct !DISubprogram(name: \"a\", linkageName: \"{first}\", file: !1, line: 1, unit: !9)\n!31 = distinct !DISubprogram(name: \"b\", linkageName: \"{second}\", file: !1, line: 1, unit: !9)\n!40 = !DILocation(line: 2, scope: !30)\n!41 = !DILocation(line: 2, scope: !31)\n"
+            )
+        };
+        let (a, b) = (
+            "_ZN2ws1g17h000000000000000aE",
+            "_ZN2ws1g17h000000000000000bE",
+        );
+        for (first, second) in [(a, b), (b, a)] {
+            let outcome = check_ir_outcome(&ir(first, second), &[], &[]);
+            let named: Vec<&str> = outcome.findings.iter().map(|f| &*f.function).collect();
+            assert_eq!(named, vec![a], "{first} first");
+        }
     }
 
     #[test]

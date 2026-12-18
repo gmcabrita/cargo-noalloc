@@ -71,7 +71,7 @@ impl Locality {
     /// Every Rust source file under the workspace members' directories,
     /// apart from target directories, so that a directive in a file with
     /// no compiled code is still read.
-    pub fn sources(&self) -> Vec<PathBuf> {
+    pub fn sources(&self) -> Result<Vec<PathBuf>, String> {
         let mut files = Vec::new();
         let mut dirs: Vec<PathBuf> = self.members.iter().cloned().collect();
         let mut seen = FxHashSet::default();
@@ -79,16 +79,18 @@ impl Locality {
             if !seen.insert(dir.clone()) || dir.starts_with(&self.target_dir) {
                 continue;
             }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for e in entries.filter_map(Result::ok) {
+            let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            for e in entries {
+                let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
                 let name = e.file_name();
                 let name = name.to_string_lossy();
                 if name.starts_with('.') || name == "target" {
                     continue;
                 }
-                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                let kind = e
+                    .file_type()
+                    .map_err(|err| format!("{}: {err}", e.path().display()))?;
+                if kind.is_dir() {
                     dirs.push(e.path());
                 } else if name.ends_with(".rs") {
                     files.push(e.path());
@@ -96,6 +98,6 @@ impl Locality {
             }
         }
         files.sort();
-        files
+        Ok(files)
     }
 }

@@ -403,3 +403,269 @@ fn a_stale_exemption_is_reported_on_its_comment() {
         "src/lib.rs:3: exemption lets nothing through; delete it\n"
     );
 }
+
+/// A scratch crate whose `src/lib.rs` is `lib`.
+fn scratch_lib(name: &str, lib: &str) -> PathBuf {
+    let dir = scratch(name);
+    write(&dir, "src/lib.rs", lib);
+    dir
+}
+
+#[test]
+fn a_function_that_loops_forever_is_checked_but_a_panic_is_not() {
+    let dir = scratch_lib(
+        "diverges",
+        "// noalloc:root\npub fn serve(v: &mut Vec<u64>, bad: bool) {\n    if bad {\n        panic!(\"{}\", format!(\"bad {}\", v.len()));\n    }\n    run(v)\n}\n\n#[inline(never)]\nfn run(v: &mut Vec<u64>) -> ! {\n    loop {\n        v.push(1);\n        std::hint::black_box(&v);\n    }\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "src/lib.rs:12: small::run: calls <alloc::vec::Vec<u64>>::push\n"
+    );
+}
+
+#[test]
+fn a_workspace_global_allocator_still_counts_as_allocating() {
+    let dir = scratch("global-allocator");
+    std::fs::remove_file(dir.join("src/lib.rs")).unwrap();
+    write(
+        &dir,
+        "src/main.rs",
+        "use std::alloc::{GlobalAlloc, Layout, System};\n\nstruct Counting;\n\nunsafe impl GlobalAlloc for Counting {\n    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {\n        unsafe { System.alloc(layout) }\n    }\n    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {\n        unsafe { System.dealloc(ptr, layout) }\n    }\n}\n\n#[global_allocator]\nstatic A: Counting = Counting;\n\nfn main() {\n    let mut v = Vec::with_capacity(4);\n    println!(\"{}\", handle(&mut v, 3));\n}\n\n// noalloc:root\n#[inline(never)]\nfn handle(v: &mut Vec<u64>, x: u64) -> u64 {\n    v.push(x);\n    v.len() as u64\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "src/main.rs:25: small::handle: calls <alloc::vec::Vec<u64>>::push\n"
+    );
+}
+
+#[test]
+fn a_static_declared_in_one_crate_keeps_its_definition_in_another() {
+    // The dependency's name decides which crate's IR is read first.
+    for dep in ["aaa", "zzz"] {
+        let dir = scratch(&format!("static-{dep}"));
+        let lib = dir.with_file_name(format!("static-dep-{dep}"));
+        if let Err(e) = std::fs::remove_dir_all(&lib) {
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        }
+        write(
+            &lib,
+            "Cargo.toml",
+            &format!("[package]\nname = \"{dep}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        );
+        write(
+            &lib,
+            "src/lib.rs",
+            "#[inline(never)]\npub fn grow(v: &mut Vec<u64>) {\n    v.push(1);\n}\npub static TABLE: [fn(&mut Vec<u64>); 1] = [grow];\n#[inline(never)]\npub fn run(t: &[fn(&mut Vec<u64>); 1], v: &mut Vec<u64>) {\n    (t[0])(v)\n}\n",
+        );
+        write(
+            &dir,
+            "Cargo.toml",
+            &format!(
+                "[package]\nname = \"small\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{dep} = {{ path = \"../static-dep-{dep}\" }}\n\n[workspace]\n"
+            ),
+        );
+        write(
+            &dir,
+            "src/lib.rs",
+            &format!(
+                "// noalloc:root\npub fn handle(v: &mut Vec<u64>) {{\n    {dep}::run(&{dep}::TABLE, v);\n}}\n"
+            ),
+        );
+        let run = noalloc(&dir, &[]);
+        assert_eq!(run.code, 1, "{dep}: {}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            format!("src/lib.rs:3: small::handle: passes {dep}::grow, which allocates\n")
+        );
+    }
+}
+
+#[test]
+fn an_async_root_checks_its_body() {
+    let lib = |attribute: &str| {
+        format!(
+            "use std::future::Future;\nuse std::pin::pin;\nuse std::task::{{Context, Poll, Waker}};\n\n// noalloc:root\n{attribute}pub async fn handle(\n    v: &mut Vec<u64>,\n    x: u64,\n) -> u64 {{\n    v.push(x);\n    v.len() as u64\n}}\n\n#[inline(never)]\npub fn drive(v: &mut Vec<u64>) -> u64 {{\n    let mut cx = Context::from_waker(Waker::noop());\n    let mut fut = pin!(handle(v, 3));\n    loop {{\n        if let Poll::Ready(n) = fut.as_mut().poll(&mut cx) {{\n            return n;\n        }}\n    }}\n}}\n"
+        )
+    };
+    for (name, attribute, line) in [("async", "", 10), ("async-never", "#[inline(never)]\n", 11)] {
+        let dir = scratch_lib(name, &lib(attribute));
+        let run = noalloc(&dir, &[]);
+        assert_eq!(run.code, 1, "{name}: {}", run.stderr);
+        assert!(
+            run.stdout
+                .starts_with(&format!("src/lib.rs:{line}: small::handle::")),
+            "{name}: {}",
+            run.stdout
+        );
+        assert!(
+            run.stdout.contains("calls <alloc::vec::Vec<u64>>::push"),
+            "{}",
+            run.stdout
+        );
+    }
+}
+
+#[test]
+fn a_generic_root_checks_its_inlined_instances_too() {
+    let dir = scratch_lib(
+        "generic-inlined",
+        "pub trait Sink {\n    fn put(&self, v: &mut Vec<u64>);\n}\npub struct Grows;\npub struct Quiet;\nimpl Sink for Grows {\n    #[inline(always)]\n    fn put(&self, v: &mut Vec<u64>) {\n        v.push(1)\n    }\n}\nimpl Sink for Quiet {\n    #[inline(always)]\n    fn put(&self, v: &mut Vec<u64>) {\n        v[0] = 1\n    }\n}\n\n// noalloc:root\npub fn feed<S: Sink>(s: &S, v: &mut Vec<u64>) {\n    s.put(v);\n}\n\npub fn quiet_ptr() -> fn(&Quiet, &mut Vec<u64>) {\n    feed::<Quiet>\n}\n\npub fn uses_grows(v: &mut Vec<u64>) {\n    feed(&Grows, v)\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "src/lib.rs:9: <small::Grows as small::Sink>::put: calls <alloc::vec::Vec<u64>>::push\n"
+    );
+}
+
+#[test]
+fn a_plain_root_without_compiled_code_cannot_run() {
+    let dir = scratch_lib(
+        "cfg-out",
+        "// noalloc:root\n#[cfg(any())]\npub fn gone(v: &mut Vec<u64>) {\n    v.push(1);\n}\n\n// noalloc:root\npub fn kept(v: &[u64]) -> u64 {\n    v.iter().sum()\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(
+        run.stderr
+            .contains("src/lib.rs:3: this root has no compiled code"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn the_allowlist_never_hides_workspace_code() {
+    let dir = scratch_lib(
+        "allow-workspace",
+        "#[inline(never)]\npub fn helper(v: &mut Vec<u64>) {\n    v.push(1);\n}\n\n// noalloc:root\npub fn handle(v: &mut Vec<u64>) {\n    helper(v);\n}\n",
+    );
+    write(&dir, "allow.txt", "measured: small::helper\n");
+    let run = noalloc(&dir, &["--allow", "allow.txt"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "src/lib.rs:3: small::helper: calls <alloc::vec::Vec<u64>>::push\n"
+    );
+}
+
+/// The host's target triple.
+fn host() -> String {
+    let out = Command::new("rustc").arg("-vV").output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix("host: "))
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_target_build_leaves_out_proc_macros_and_their_dependencies() {
+    let dir = scratch("proc-macro");
+    write(
+        &dir,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"3\"\n",
+    );
+    std::fs::remove_dir_all(dir.join("src")).unwrap();
+    write(
+        &dir,
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nmac = { path = \"../mac\" }\nhelper = { path = \"../helper\" }\n",
+    );
+    write(
+        &dir,
+        "app/src/lib.rs",
+        "mac::nothing!();\n\n// noalloc:root\npub fn handle(v: &mut Vec<u64>) {\n    v.push(helper::one());\n}\n",
+    );
+    write(
+        &dir,
+        "mac/Cargo.toml",
+        "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n[dependencies]\nhelper = { path = \"../helper\" }\n",
+    );
+    write(
+        &dir,
+        "mac/src/lib.rs",
+        "use proc_macro::TokenStream;\n#[proc_macro]\npub fn nothing(_: TokenStream) -> TokenStream {\n    helper::text().parse().unwrap()\n}\n",
+    );
+    write(
+        &dir,
+        "helper/Cargo.toml",
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &dir,
+        "helper/src/lib.rs",
+        "pub fn text() -> String {\n    String::new()\n}\n\n#[inline(never)]\npub fn one() -> u64 {\n    1\n}\n",
+    );
+    let run = noalloc(&dir, &["--target", &host()]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "app/src/lib.rs:5: app::handle: calls <alloc::vec::Vec<u64>>::push\n"
+    );
+}
+
+/// The files under `dir` whose names end with `suffix`.
+fn files_ending(dir: &Path, suffix: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.to_string_lossy().ends_with(suffix) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn ir_that_a_build_did_not_write_stops_the_check() {
+    let dir = scratch("tampered");
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    let build = target_dir(&dir).join("noalloc");
+    let record = files_ending(&build, "small.noalloc")
+        .into_iter()
+        .chain(files_ending(&build, ".noalloc").into_iter().filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("small-"))
+        }))
+        .next()
+        .unwrap();
+
+    // A target the toolchain has no standard library for: std is read for
+    // the target the build recorded.
+    let text = std::fs::read_to_string(&record).unwrap();
+    let rest = text.split_once('\n').unwrap().1;
+    std::fs::write(&record, format!("target no-such-target\n{rest}")).unwrap();
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(run.stderr.contains("no-such-target"), "{}", run.stderr);
+
+    std::fs::write(&record, text).unwrap();
+    for ir in files_ending(&build, ".ll") {
+        std::fs::remove_file(ir).unwrap();
+    }
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(
+        run.stderr
+            .contains("found no complete LLVM IR for crate `small`"),
+        "{}",
+        run.stderr
+    );
+
+    std::fs::remove_file(&record).unwrap();
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+}

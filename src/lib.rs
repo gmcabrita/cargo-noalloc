@@ -5,6 +5,7 @@ mod allowlist;
 mod analysis;
 mod baseline;
 mod build;
+mod cfg;
 mod cli;
 mod directives;
 mod hash;
@@ -14,6 +15,7 @@ mod objects;
 mod paths;
 mod program;
 mod report;
+mod wrapper;
 
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -38,8 +40,8 @@ const FAILED_TO_RUN: i32 = 2;
 
 pub fn main() -> i32 {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if std::env::var_os(build::WRAPPER_ENV).is_some() {
-        return build::wrap(args);
+    if std::env::var_os(wrapper::WRAPPER_ENV).is_some() {
+        return wrapper::wrap(args);
     }
     if args.first().is_some_and(|a| a == "noalloc") {
         args.remove(0);
@@ -49,7 +51,7 @@ pub fn main() -> i32 {
     run(args, &mut stdout.lock(), &mut stderr.lock())
 }
 
-pub fn run(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+fn run(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let args = match cli::parse(args) {
         Ok(Command::Check(a)) => a,
         Ok(Command::Help) => return print_or_fail(out, err, cli::USAGE),
@@ -112,7 +114,7 @@ fn check(args: &Args, out: &mut dyn Write, err: &mut dyn Write) -> Result<bool, 
     let failed = match &args.baseline {
         Baseline::None => report::print_findings(&current, out).map_err(report::write_failed)?,
         Baseline::Start(path) => {
-            write_file(path, &report::start_baseline(&current))?;
+            create_file(path, &report::start_baseline(&current))?;
             tell(
                 err,
                 format_args!("wrote {} allocations to {}", current.len(), path.display()),
@@ -120,6 +122,12 @@ fn check(args: &Args, out: &mut dyn Write, err: &mut dyn Write) -> Result<bool, 
             false
         }
         Baseline::Prune(path) => {
+            if read_baseline(&args.baseline)? != listed {
+                return Err(format!(
+                    "{} changed during the check; run it again",
+                    path.display()
+                ));
+            }
             let pruned =
                 report::prune_baseline(&listed, &current, out).map_err(report::write_failed)?;
             if let Some((text, count)) = pruned.rewrite {
@@ -137,8 +145,8 @@ fn check(args: &Args, out: &mut dyn Write, err: &mut dyn Write) -> Result<bool, 
     };
     let stale = report::print_exemptions(&outcome, &marked.comments, &locality, args.report, out)
         .map_err(report::write_failed)?;
-    // Freeing the program's hundreds of thousands of allocations takes
-    // longer than the analysis; the process ends next.
+    // Freeing the program takes longer than the analysis, and `main`, the
+    // only way here, ends the process next.
     std::mem::forget(program);
     Ok(failed || stale)
 }
@@ -203,10 +211,10 @@ fn compile(
         };
         let mut program = program::link(modules, compiled);
         program.classify(&|name| allow.allows(name));
-        // The standard library always calls the allocator. Finding no call
-        // means this toolchain names it in a way the check does not know,
-        // and every allocation would go unreported.
-        if !program.nodes.iter().any(|n| n.class.allocator) {
+        // The standard library always calls rustc's allocator shims. Finding
+        // none means this toolchain names them in a way the check does not
+        // know, and every allocation would go unreported.
+        if !program.nodes.iter().any(|n| n.class.rust_allocator) {
             return Err("found no call to the allocator in the build; this Rust toolchain may be too new or too old for cargo-noalloc".into());
         }
         Ok(program)
@@ -282,6 +290,10 @@ fn parse_file(file: &Path, text: &mut String) -> Result<ir::Module, String> {
     std::fs::File::open(file)
         .and_then(|mut f| f.read_to_string(text))
         .map_err(|e| format!("{}: {e}", file.display()))?;
+    // An empty or truncated file would parse as a module without code.
+    if !text.starts_with("; ModuleID") {
+        return Err(format!("{}: not LLVM IR", file.display()));
+    }
     ir::parse(text).map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -322,7 +334,7 @@ fn read_directives(
         comments: FxHashMap::default(),
     };
     let mut problems = Vec::new();
-    for file in source_files(local_files, locality) {
+    for file in source_files(local_files, locality)? {
         let source = std::fs::read_to_string(&*file).map_err(|e| format!("{file}: {e}"))?;
         let d = directives::parse(&source);
         let shown = locality.show(&file);
@@ -334,11 +346,12 @@ fn read_directives(
             marked.exempt.insert(line.clone());
             marked.comments.insert(line, e.comment);
         }
-        for line in d.roots {
-            match program.root_at(&file, line) {
+        for root in d.roots {
+            match program.root_at(&file, &root) {
                 Some(found) => marked.roots.extend(found),
                 None => problems.push(format!(
-                    "{shown}:{line}: this root has no compiled code; call it from the workspace, or make it a pub fn with #[inline(never)]",
+                    "{shown}:{}: this root has no compiled code; call it from the workspace, or make it a pub fn with #[inline(never)]",
+                    root.line
                 )),
             }
         }
@@ -355,7 +368,10 @@ fn read_directives(
 
 /// The workspace's source files, each named as the compiled code names it
 /// when it has code, so that directives match the code's lines.
-fn source_files(local_files: &FxHashSet<Arc<str>>, locality: &Locality) -> Vec<Arc<str>> {
+fn source_files(
+    local_files: &FxHashSet<Arc<str>>,
+    locality: &Locality,
+) -> Result<Vec<Arc<str>>, String> {
     let compiled: FxHashSet<PathBuf> = local_files
         .iter()
         .map(|f| paths::canonical(Path::new(&**f)))
@@ -363,14 +379,24 @@ fn source_files(local_files: &FxHashSet<Arc<str>>, locality: &Locality) -> Vec<A
     let mut files: Vec<Arc<str>> = local_files.iter().cloned().collect();
     files.extend(
         locality
-            .sources()
+            .sources()?
             .into_iter()
             .filter(|f| !compiled.contains(&paths::canonical(f)))
             .map(|f| Arc::<str>::from(f.to_string_lossy()))
             .filter(|f| locality.is_local(f)),
     );
     files.sort();
-    files
+    Ok(files)
+}
+
+/// Writes a new file, failing if one appeared since the check began.
+fn create_file(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
@@ -391,6 +417,41 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn parsed_modules_keep_the_order_of_their_files() {
+        let dir = std::env::temp_dir().join(format!("cargo-noalloc-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Larger files are parsed first; linking needs the files' order.
+        let files: Vec<PathBuf> = [("small", 1), ("large", 200), ("medium", 20)]
+            .iter()
+            .map(|&(name, padding)| {
+                let path = dir.join(format!("{name}.ll"));
+                let globals: String = (0..padding)
+                    .map(|i| format!("@{name}{i} = global i8 0\n"))
+                    .collect();
+                std::fs::write(&path, format!("; ModuleID = '{name}'\n{globals}")).unwrap();
+                path
+            })
+            .collect();
+        let modules = parse_ir(&files).unwrap();
+        let first: Vec<&str> = modules
+            .iter()
+            .map(|m| &*m.names[m.globals[0].name as usize])
+            .collect();
+        assert_eq!(first, vec!["small0", "large0", "medium0"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_ir_cannot_run() {
+        let dir = std::env::temp_dir().join(format!("cargo-noalloc-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("empty.ll");
+        std::fs::write(&file, "").unwrap();
+        assert!(parse_ir(&[file]).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

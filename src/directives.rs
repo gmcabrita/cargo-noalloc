@@ -4,12 +4,25 @@
 //! - `// noalloc:exempt <reason>` exempts the line it ends, and everything
 //!   that line calls. On a line by itself it applies to the next line.
 
+/// Lines past a root's signature to look for the `{` that opens its body.
+const SIGNATURE_LINES_MAX: usize = 64;
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Directives {
-    /// The line of each root function's signature.
-    pub roots: Vec<u32>,
+    pub roots: Vec<Root>,
     pub exemptions: Vec<Exemption>,
     pub errors: Vec<(u32, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    /// The function's name, without its path.
+    pub name: String,
+    /// The line the function's signature starts on.
+    pub line: u32,
+    /// The line of the `{` that opens its body, where the compiler starts
+    /// the code it splits off, such as an `async fn`'s state machine.
+    pub body: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +52,11 @@ pub fn parse(source: &str) -> Directives {
                 "noalloc:root must be on its own line before a function".into(),
             )),
             ("root", false) => match next_item() {
-                Some(j) if is_fn(lines[j]) => d.roots.push(line_number(j)),
+                Some(j) if is_fn(lines[j]) => d.roots.push(Root {
+                    name: fn_name(lines[j]).to_string(),
+                    line: line_number(j),
+                    body: line_number(body_line(&info, j)),
+                }),
                 _ => d
                     .errors
                     .push((number, "noalloc:root must come before a function".into())),
@@ -77,7 +94,10 @@ fn line_number(index: usize) -> u32 {
 
 /// The text of a `// noalloc:` comment, given the comment from its `//`.
 fn directive(comment: &str) -> Option<&str> {
-    let rest = comment[2..].trim_start().strip_prefix("noalloc:")?;
+    let rest = comment
+        .trim_start_matches('/')
+        .trim_start()
+        .strip_prefix("noalloc:")?;
     Some(rest.trim_end())
 }
 
@@ -89,6 +109,8 @@ struct LineInfo {
     comment: Option<usize>,
     /// The line holds code outside comments, including string contents.
     has_code: bool,
+    /// The line holds a `{` in code.
+    opens: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -197,6 +219,7 @@ fn lex_code(b: &[u8], i: usize, info: &mut LineInfo) -> (State, usize) {
         return (State::Block(1), 2);
     }
     info.has_code = true;
+    info.opens |= c == b'{';
     if c == b'"' {
         return (State::Str, 1);
     }
@@ -244,35 +267,72 @@ fn raw_string_start(b: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// The next line from `from` holding code, past blank lines, comments,
-/// and attributes.
+/// and attributes, including a line whose code follows an attribute.
 fn item_line(lines: &[&str], info: &[LineInfo], from: usize) -> Option<usize> {
-    let mut depth = 0i32;
+    let mut depth = 0u32;
     for (j, (line, li)) in lines.iter().zip(info).enumerate().skip(from) {
-        let t = line.trim();
-        if depth > 0 {
-            depth += bracket_balance(t);
-            continue;
-        }
         if !li.has_code {
             continue;
         }
-        if t.starts_with("#[") {
-            depth = bracket_balance(t);
-            continue;
+        if after_attributes(line, &mut depth) {
+            return Some(j);
         }
-        return Some(j);
     }
     None
 }
 
-fn bracket_balance(s: &str) -> i32 {
-    s.chars()
-        .map(|c| match c {
-            '[' => 1,
-            ']' => -1,
-            _ => 0,
-        })
-        .sum()
+/// Reads a line inside or after attributes, with `depth` the brackets
+/// left open by earlier lines. Returns whether code follows them on it.
+fn after_attributes(line: &str, depth: &mut u32) -> bool {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if *depth == 0 {
+            let rest = line[i..].trim_start();
+            if rest.is_empty() || rest.starts_with("//") {
+                return false;
+            }
+            if !rest.starts_with("#[") && !rest.starts_with("#![") {
+                return true;
+            }
+            i = b.len() - rest.len() + rest.find('[').unwrap_or(0);
+        }
+        match b[i] {
+            b'[' => *depth += 1,
+            b']' => *depth = depth.saturating_sub(1),
+            b'"' => i = skip_string(b, i),
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The index of a string literal's closing quote.
+fn skip_string(b: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < b.len() && b[i] != b'"' {
+        i += if b[i] == b'\\' { 2 } else { 1 };
+    }
+    i
+}
+
+/// The line of the `{` that opens the body of the function whose
+/// signature starts on `fn_line`, or that line when none is near.
+fn body_line(info: &[LineInfo], fn_line: usize) -> usize {
+    info.iter()
+        .enumerate()
+        .skip(fn_line)
+        .take(SIGNATURE_LINES_MAX)
+        .find(|(_, li)| li.opens)
+        .map_or(fn_line, |(k, _)| k)
+}
+
+/// The name after `fn` on a signature's line.
+fn fn_name(line: &str) -> &str {
+    let mut words = line.split(|c: char| !c.is_alphanumeric() && c != '_');
+    words.find(|w| *w == "fn");
+    words.find(|w| !w.is_empty()).unwrap_or("")
 }
 
 fn is_fn(line: &str) -> bool {
@@ -298,8 +358,39 @@ mod tests {
              //noalloc:root\n\
              fn other() {}\n",
         );
-        assert_eq!(d.roots, vec![8, 10]);
+        let lines: Vec<u32> = d.roots.iter().map(|r| r.line).collect();
+        assert_eq!(lines, vec![8, 10]);
         assert!(d.errors.is_empty());
+    }
+
+    #[test]
+    fn a_root_can_share_its_line_with_an_attribute() {
+        let d = parse(
+            "// noalloc:root\n#[inline(never)] #[doc = \"]\"] pub fn handle() { v.push(1) }\npub fn other() {}\n",
+        );
+        assert_eq!(
+            d.roots,
+            vec![Root {
+                name: "handle".into(),
+                line: 2,
+                body: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn finds_where_a_wrapped_signatures_body_opens() {
+        let d = parse(
+            "// noalloc:root\npub async fn handle(\n    v: &mut Vec<u64>,\n) -> u64 {\n    0\n}\n",
+        );
+        assert_eq!(
+            d.roots,
+            vec![Root {
+                name: "handle".into(),
+                line: 2,
+                body: 4
+            }]
+        );
     }
 
     #[test]
@@ -351,6 +442,33 @@ mod tests {
              fn f() {}\n",
         );
         assert_eq!(d, Directives::default());
+    }
+
+    #[test]
+    fn reads_code_again_after_each_string_and_comment() {
+        let constructs = [
+            "let s = \"a // noalloc:root \\\" b\";",
+            "/* /* nested */ // noalloc:root */",
+            "/* one\n // noalloc:root\n two */",
+            "let r = r##\" \"# // noalloc:root \"##;",
+            "let b = br#\" // noalloc:root \"#;",
+            "let c = cr\" // noalloc:root \";",
+            "let r = r\" // noalloc:root \";",
+            "let q = '\"';",
+        ];
+        for construct in constructs {
+            let d = parse(&format!("{construct}\n// noalloc:root\nfn f() {{}}\n"));
+            let lines: Vec<u32> = d.roots.iter().map(|r| r.line).collect();
+            let fn_line = u32::try_from(construct.lines().count() + 2).unwrap();
+            assert_eq!(lines, vec![fn_line], "{construct}");
+            assert!(d.errors.is_empty(), "{construct}: {:?}", d.errors);
+        }
+    }
+
+    #[test]
+    fn four_slashes_start_a_plain_comment() {
+        let d = parse("//// noalloc:root\nfn f() {}\n");
+        assert_eq!(d.roots.len(), 1);
     }
 
     #[test]

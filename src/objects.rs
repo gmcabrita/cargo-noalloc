@@ -10,8 +10,8 @@ use object::read::archive::ArchiveFile;
 
 use crate::hash::FxHashMap;
 use object::{
-    Architecture, BinaryFormat, Object, ObjectSection, ObjectSymbol, Relocation, RelocationKind,
-    RelocationTarget, SectionIndex, SectionKind, SymbolIndex, SymbolKind,
+    Architecture, BinaryFormat, Object, ObjectSection, ObjectSymbol, Relocation, RelocationFlags,
+    RelocationKind, RelocationTarget, SectionIndex, SectionKind, SymbolIndex, SymbolKind,
 };
 
 #[derive(Default)]
@@ -66,15 +66,17 @@ impl ObjectCode {
         let mut places = std::mem::take(&mut self.places);
         places.clear();
         self.add_symbols(&file, macho, &mut places);
+        let mut to = Vec::new();
         for section in file.sections().filter(scanned) {
             let index = section.index();
             for (offset, reloc) in section.relocations() {
                 let from = places.node_at(&mut self.nodes, index, offset);
-                let Some(to) = self.target(&mut places, &file, &reloc, macho) else {
-                    continue;
-                };
-                if to != Ref::Node(from) && !self.nodes[from].refs.contains(&to) {
-                    self.nodes[from].refs.push(to);
+                to.clear();
+                self.targets(&mut places, &file, &section, offset, &reloc, macho, &mut to);
+                for &t in &to {
+                    if t != Ref::Node(from) && !self.nodes[from].refs.contains(&t) {
+                        self.nodes[from].refs.push(t);
+                    }
                 }
             }
         }
@@ -130,35 +132,82 @@ impl ObjectCode {
         }
     }
 
-    /// What a relocation points to, if it is code or data.
-    fn target(
+    /// What a relocation points to, if it is code or data, added to `to`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one relocation's context, used once"
+    )]
+    fn targets(
         &mut self,
         places: &mut Places,
         file: &object::File,
+        source: &object::Section,
+        at: u64,
         reloc: &Relocation,
         macho: bool,
-    ) -> Option<Ref> {
-        let offset = section_offset(file, reloc);
+        to: &mut Vec<Ref>,
+    ) {
         let si = match reloc.target() {
             RelocationTarget::Symbol(si) => si,
             RelocationTarget::Section(target) => {
-                return Some(Ref::Node(places.node_at(&mut self.nodes, target, offset)));
+                return self.in_section(places, file, source, at, reloc, target, to);
             }
-            RelocationTarget::Absolute | _ => return None,
+            RelocationTarget::Absolute | _ => return,
         };
         if let Some(&id) = places.by_symbol.get(&si) {
-            return Some(Ref::Node(id));
+            return to.push(Ref::Node(id));
         }
-        let sym = file.symbol_by_index(si).ok()?;
+        let Ok(sym) = file.symbol_by_index(si) else {
+            return;
+        };
         if sym.kind() == SymbolKind::Section {
-            let target = sym.section_index()?;
-            return Some(Ref::Node(places.node_at(&mut self.nodes, target, offset)));
+            if let Some(target) = sym.section_index() {
+                self.in_section(places, file, source, at, reloc, target, to);
+            }
+            return;
         }
         if !sym.is_undefined() {
-            return None;
+            // A defined symbol that has no node of its own, such as one
+            // whose name cannot be read: take the code at its place.
+            if let Some(section) = sym.section_index() {
+                let base = file.section_by_index(section).map_or(0, |s| s.address());
+                let at = sym.address().saturating_sub(base);
+                to.push(Ref::Node(places.node_at(&mut self.nodes, section, at)));
+            }
+            return;
         }
-        let name = sym.name().ok().filter(|n| !n.is_empty())?;
-        Some(Ref::Name(self.name_id(normalize(name, macho))))
+        if let Some(name) = sym.name().ok().filter(|n| !n.is_empty()) {
+            to.push(Ref::Name(self.name_id(normalize(name, macho))));
+        }
+    }
+
+    /// The code a relocation relative to a section points to: the node at
+    /// the place the relocation names, or every node in the section when
+    /// the place cannot be told.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one relocation's context, used once"
+    )]
+    fn in_section(
+        &mut self,
+        places: &mut Places,
+        file: &object::File,
+        source: &object::Section,
+        at: u64,
+        reloc: &Relocation,
+        target: SectionIndex,
+        to: &mut Vec<Ref>,
+    ) {
+        match section_place(file, source, at, reloc, target) {
+            Place::At(offset) => {
+                to.push(Ref::Node(places.node_at(&mut self.nodes, target, offset)))
+            }
+            Place::Paired => {}
+            Place::Unknown => match places.by_section.get(&target) {
+                Some(entries) => to.extend(entries.iter().map(|&(_, id)| Ref::Node(id))),
+                None => to.push(Ref::Node(places.node_at(&mut self.nodes, target, 0))),
+            },
+        }
     }
 
     fn name_id(&mut self, name: &str) -> usize {
@@ -213,11 +262,60 @@ impl Places {
     }
 }
 
-/// Where in its target section a relocation points. On x86 a PC-relative
-/// field counts from the end of the field, which the addend folds in.
-/// Implicit addends, stored in the code as on Mach-O, read as 0: the
-/// target's first symbol.
-fn section_offset(file: &object::File, reloc: &Relocation) -> u64 {
+/// Where a relocation relative to a section points in it.
+#[derive(Debug, PartialEq, Eq)]
+enum Place {
+    At(u64),
+    /// The first of a pair that the second resolves, as an arm64 `adrp`
+    /// is by the `add` or load after it.
+    Paired,
+    Unknown,
+}
+
+/// Where in its target section a relocation points. An explicit addend
+/// gives the offset; an implicit one is in the bytes it relocates, as on
+/// Mach-O and COFF, and is decoded by format and relocation type.
+fn section_place(
+    file: &object::File,
+    source: &object::Section,
+    at: u64,
+    reloc: &Relocation,
+    target: SectionIndex,
+) -> Place {
+    if !reloc.has_implicit_addend() {
+        return Place::At(explicit_offset(file, reloc));
+    }
+    let (Ok(data), Ok(target)) = (source.data(), file.section_by_index(target)) else {
+        return Place::Unknown;
+    };
+    let Some(bytes) = usize::try_from(at).ok().and_then(|at| data.get(at..)) else {
+        return Place::Unknown;
+    };
+    // The address of the relocated bytes; for arm64, of the instruction.
+    let here = source.address().wrapping_add(at);
+    let address = match (reloc.flags(), file.architecture()) {
+        (RelocationFlags::Coff { typ }, arch) => return coff_offset(typ, arch, bytes),
+        (RelocationFlags::MachO { r_type, .. }, Architecture::X86_64) => {
+            macho_x86_64_address(r_type, bytes, here)
+        }
+        (RelocationFlags::MachO { r_type, .. }, Architecture::Aarch64) => {
+            match macho_arm64_address(r_type, data, at, here) {
+                Some(Place::At(address)) => Some(address),
+                Some(place) => return place,
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    match address.and_then(|a| a.checked_sub(target.address())) {
+        Some(offset) => Place::At(offset),
+        None => Place::Unknown,
+    }
+}
+
+/// An explicit addend's offset. On x86 a PC-relative field counts from
+/// the end of the field, which the addend folds in.
+fn explicit_offset(file: &object::File, reloc: &Relocation) -> u64 {
     let mut addend = reloc.addend();
     let pc_relative = matches!(
         reloc.kind(),
@@ -233,6 +331,141 @@ fn section_offset(file: &object::File, reloc: &Relocation) -> u64 {
     }
     // A negative offset points before its section; take its start.
     u64::try_from(addend).unwrap_or(0)
+}
+
+/// For COFF, the stored value is the offset from the section's start.
+/// Relocation types mean different things on each machine.
+fn coff_offset(typ: object::pe::RelocationType, arch: Architecture, bytes: &[u8]) -> Place {
+    use object::pe;
+    let offset = match arch {
+        Architecture::X86_64 => match typ {
+            pe::IMAGE_REL_AMD64_ADDR64 => read_u64(bytes),
+            pe::IMAGE_REL_AMD64_ADDR32
+            | pe::IMAGE_REL_AMD64_ADDR32NB
+            | pe::IMAGE_REL_AMD64_REL32
+            | pe::IMAGE_REL_AMD64_REL32_1
+            | pe::IMAGE_REL_AMD64_REL32_2
+            | pe::IMAGE_REL_AMD64_REL32_3
+            | pe::IMAGE_REL_AMD64_REL32_4
+            | pe::IMAGE_REL_AMD64_REL32_5 => read_u32(bytes).map(u64::from),
+            _ => None,
+        },
+        Architecture::Aarch64 => match typ {
+            pe::IMAGE_REL_ARM64_ADDR64 => read_u64(bytes),
+            pe::IMAGE_REL_ARM64_ADDR32 | pe::IMAGE_REL_ARM64_ADDR32NB => {
+                read_u32(bytes).map(u64::from)
+            }
+            _ => None,
+        },
+        // Other machines' types are not decoded: the place is unknown.
+        Architecture::Unknown | Architecture::I386 | Architecture::Arm | _ => None,
+    };
+    offset.map_or(Place::Unknown, Place::At)
+}
+
+/// For x86-64 Mach-O, an absolute pointer holds the address; a
+/// PC-relative field holds the distance from the end of the instruction,
+/// which ends that many bytes after the field.
+fn macho_x86_64_address(
+    r_type: object::macho::RelocationType,
+    bytes: &[u8],
+    here: u64,
+) -> Option<u64> {
+    use object::macho;
+    let after_field = match r_type {
+        macho::X86_64_RELOC_UNSIGNED => return read_u64(bytes),
+        macho::X86_64_RELOC_SIGNED | macho::X86_64_RELOC_BRANCH => 4,
+        macho::X86_64_RELOC_SIGNED_1 => 5,
+        macho::X86_64_RELOC_SIGNED_2 => 6,
+        macho::X86_64_RELOC_SIGNED_4 => 8,
+        _ => return None,
+    };
+    let distance = i64::from(i32::from_le_bytes(bytes.get(..4)?.try_into().ok()?));
+    here.checked_add(after_field)?.checked_add_signed(distance)
+}
+
+/// For arm64 Mach-O, an absolute pointer holds the address. An address
+/// built by `adrp` and an `add` or load is decoded from the two
+/// instructions at the second's relocation, so the first's is `Paired`.
+fn macho_arm64_address(
+    r_type: object::macho::RelocationType,
+    data: &[u8],
+    at: u64,
+    here: u64,
+) -> Option<Place> {
+    use object::macho;
+    let at = usize::try_from(at).ok()?;
+    match r_type {
+        macho::ARM64_RELOC_UNSIGNED => read_u64(data.get(at..)?).map(Place::At),
+        macho::ARM64_RELOC_PAGE21 => Some(Place::Paired),
+        macho::ARM64_RELOC_PAGEOFF12 => {
+            let insn = read_u32(data.get(at..)?)?;
+            let (base, low) = page_offset(insn)?;
+            let page = preceding_adrp(data, at, here, base)?;
+            Some(Place::At(page + low))
+        }
+        macho::ARM64_RELOC_BRANCH26 => {
+            let insn = read_u32(data.get(at..)?)?;
+            let words = i64::from(((insn & 0x03ff_ffff) << 6).cast_signed() >> 6);
+            here.checked_add_signed(words * 4).map(Place::At)
+        }
+        _ => None,
+    }
+}
+
+/// Instructions to look back for the `adrp` an `add` or load pairs with.
+const ADRP_DISTANCE_MAX: usize = 16;
+
+/// The page the `adrp` before `at` loads into register `base`.
+fn preceding_adrp(data: &[u8], at: usize, here: u64, base: u32) -> Option<u64> {
+    (1..=ADRP_DISTANCE_MAX).find_map(|back| {
+        let from = at.checked_sub(back * 4)?;
+        let insn = read_u32(data.get(from..)?)?;
+        let pc = here.checked_sub(u64::try_from(back * 4).ok()?)?;
+        adrp_page(insn, pc)
+            .filter(|&(rd, _)| rd == base)
+            .map(|(_, page)| page)
+    })
+}
+
+/// For an `adrp`, its destination register and the page it loads.
+fn adrp_page(insn: u32, pc: u64) -> Option<(u32, u64)> {
+    if insn & 0x9f00_0000 != 0x9000_0000 {
+        return None;
+    }
+    let pages = ((insn >> 5) & 0x7_ffff) << 2 | ((insn >> 29) & 0x3);
+    let pages = i64::from((pages << 11).cast_signed() >> 11);
+    let page = (pc & !0xfff).checked_add_signed(pages << 12)?;
+    Some((insn & 0x1f, page))
+}
+
+/// For an `add` of an immediate, or a load or store at an unsigned
+/// offset, its base register and the low bits of the address it forms.
+fn page_offset(insn: u32) -> Option<(u32, u64)> {
+    let base = (insn >> 5) & 0x1f;
+    let imm12 = u64::from((insn >> 10) & 0xfff);
+    if insn & 0x7f80_0000 == 0x1100_0000 {
+        return Some((base, imm12));
+    }
+    if insn & 0x3b00_0000 == 0x3900_0000 {
+        let size = insn >> 30;
+        let vector = insn & 0x0400_0000 != 0;
+        let scale = if vector && size == 0 && insn & 0x0080_0000 != 0 {
+            4
+        } else {
+            size
+        };
+        return Some((base, imm12 << scale));
+    }
+    None
+}
+
+fn read_u32(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
+}
+
+fn read_u64(bytes: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))
 }
 
 /// A symbol's name as the IR names it: Mach-O adds a leading `_`.
@@ -306,39 +539,113 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn follows_calls_to_other_sections_and_undefined_symbols() {
-        let mut obj =
-            write::Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    /// An object with `f`, and `first` and `second` sharing a section,
+    /// where `f` calls `second` through the section and `g`, undefined,
+    /// and unwind tables point at `f`.
+    fn shared_section(format: BinaryFormat) -> Vec<u8> {
+        let mut obj = write::Object::new(format, Architecture::X86_64, Endianness::Little);
         let text_f = obj.add_section(Vec::new(), b".text.f".to_vec(), SectionKind::Text);
         let text_h = obj.add_section(Vec::new(), b".text.h".to_vec(), SectionKind::Text);
         let unwind = obj.add_section(Vec::new(), b".eh_frame".to_vec(), SectionKind::ReadOnlyData);
         obj.append_section_data(text_f, &[0x90; 16], 1);
-        obj.append_section_data(text_h, &[0x90; 8], 1);
+        obj.append_section_data(text_h, &[0x90; 16], 1);
         obj.append_section_data(unwind, &[0; 8], 1);
         let f = obj.add_symbol(symbol(
             "f",
             SymbolSection::Section(text_f),
             SymbolScope::Linkage,
         ));
-        obj.add_symbol(symbol(
-            "h",
-            SymbolSection::Section(text_h),
-            SymbolScope::Compilation,
-        ));
+        for (name, at) in [("first", 0), ("second", 8)] {
+            obj.add_symbol(Symbol {
+                value: at,
+                ..symbol(
+                    name,
+                    SymbolSection::Section(text_h),
+                    SymbolScope::Compilation,
+                )
+            });
+        }
         let g = obj.add_symbol(symbol("g", SymbolSection::Undefined, SymbolScope::Unknown));
         let h_section = obj.section_symbol(text_h);
-        // A PC-relative call counts from the end of its 4-byte field.
-        obj.add_relocation(text_f, relative(1, h_section, -4))
+        // A PC-relative call counts from the end of its 4-byte field, so
+        // `second`, at 8, is the addend 4.
+        obj.add_relocation(text_f, relative(1, h_section, 4))
             .unwrap();
         obj.add_relocation(text_f, relative(6, g, -4)).unwrap();
         obj.add_relocation(unwind, relative(0, f, 0)).unwrap();
-        let bytes = obj.write().unwrap();
+        obj.write().unwrap()
+    }
 
-        let mut code = ObjectCode::default();
-        code.add_object(&bytes).unwrap();
-        assert_eq!(refs(&code, "f"), vec!["h", "undefined g"]);
-        assert!(refs(&code, "h").is_empty(), "unwind tables are not calls");
+    #[test]
+    fn follows_a_call_to_a_symbol_inside_another_section() {
+        for format in [BinaryFormat::Elf, BinaryFormat::Coff] {
+            let mut code = ObjectCode::default();
+            code.add_object(&shared_section(format)).unwrap();
+            assert_eq!(
+                refs(&code, "f"),
+                vec!["second", "undefined g"],
+                "{format:?}"
+            );
+            let into_f = code
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.refs
+                        .iter()
+                        .any(|r| matches!(r, Ref::Node(k) if &*code.nodes[*k].name == "f"))
+                })
+                .count();
+            assert_eq!(into_f, 0, "{format:?}: unwind tables are not calls");
+        }
+    }
+
+    #[test]
+    fn decodes_arm64_addresses() {
+        let adrp = |rd: u32, pages: u32| 0x9000_0000 | (pages & 3) << 29 | (pages >> 2) << 5 | rd;
+        assert_eq!(adrp_page(adrp(1, 3), 0x1234), Some((1, 0x4000)));
+        let add = 0x9100_0000 | 0x123 << 10 | 1 << 5 | 1;
+        assert_eq!(page_offset(add), Some((1, 0x123)));
+        let load_x0 = 0xf940_0000 | 1 << 10 | 1 << 5;
+        assert_eq!(
+            page_offset(load_x0),
+            Some((1, 8)),
+            "a 64-bit load scales by 8"
+        );
+        assert_eq!(page_offset(0xd503_201f), None, "a nop forms no address");
+
+        // `adrp x1` two instructions before the `add x1, x1, #0x10`.
+        let mut code = Vec::new();
+        for insn in [
+            adrp(1, 1),
+            0xd503_201f,
+            0x9100_0000 | 0x10 << 10 | 1 << 5 | 1,
+        ] {
+            code.extend_from_slice(&u32::to_le_bytes(insn));
+        }
+        let pageoff = object::macho::ARM64_RELOC_PAGEOFF12;
+        assert_eq!(
+            macho_arm64_address(pageoff, &code, 8, 0x2008),
+            Some(Place::At(0x3010))
+        );
+        let page = object::macho::ARM64_RELOC_PAGE21;
+        assert_eq!(
+            macho_arm64_address(page, &code, 0, 0x2000),
+            Some(Place::Paired)
+        );
+    }
+
+    #[test]
+    fn decodes_x86_64_mach_o_displacements() {
+        let signed = object::macho::X86_64_RELOC_SIGNED;
+        assert_eq!(
+            macho_x86_64_address(signed, &16i32.to_le_bytes(), 0x100),
+            Some(0x114)
+        );
+        let signed_4 = object::macho::X86_64_RELOC_SIGNED_4;
+        assert_eq!(
+            macho_x86_64_address(signed_4, &(-8i32).to_le_bytes(), 0x100),
+            Some(0x100)
+        );
     }
 
     #[test]

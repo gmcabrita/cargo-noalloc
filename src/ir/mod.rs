@@ -10,6 +10,7 @@ mod metadata;
 
 use std::sync::Arc;
 
+use crate::cfg::{self, Cfg, Ending, Gate};
 use crate::hash::{FxHashMap, FxHashSet};
 use lex::{
     after_params, attribute_groups, block_label, contains, find_callee, first_global_name,
@@ -37,11 +38,11 @@ pub struct Function {
     pub name: Sym,
     /// `internal` or `private` linkage: visible only inside the module.
     pub local: bool,
-    pub noreturn: bool,
     pub subprogram: Option<Subprogram>,
     pub sites: Vec<Site>,
     /// The source frames of every instruction, once each.
     pub locations: Vec<Frames>,
+    pub cfg: Cfg<Sym>,
 }
 
 /// A location's source frames, innermost (most deeply inlined) first, as
@@ -79,10 +80,8 @@ pub enum Target {
 pub struct Site {
     pub target: Target,
     pub frames: Frames,
-    /// Every path from this site ends in `unreachable` or unwinding, or
-    /// the call itself is marked `noreturn`, so it only runs on the way
-    /// to a panic or abort.
-    pub doomed: bool,
+    /// The block of [`Function::cfg`] the site is in.
+    pub block: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -112,7 +111,7 @@ pub fn parse(text: &str) -> Result<Module, String> {
         ids: FxHashMap::default(),
         body: Body::default(),
         pending: Vec::new(),
-        pending_sites: Vec::new(),
+        sites: Vec::new(),
         pending_locations: Vec::new(),
         declarations: Vec::new(),
     };
@@ -123,7 +122,10 @@ pub fn parse(text: &str) -> Result<Module, String> {
     let mut lines: Lines = text.lines().enumerate().peekable();
     while let Some((i, line)) = lines.next() {
         if line.starts_with('!') {
-            p.meta.add(line);
+            // Each node takes a line, so no id exceeds the text's length.
+            p.meta
+                .add(line, text.len())
+                .map_err(|e| format!("line {}: {e}", i + 1))?;
         } else if line.starts_with("define ") {
             p.function(i + 1, line, &mut lines)?;
         } else if line.starts_with("declare ") {
@@ -145,8 +147,8 @@ pub fn parse(text: &str) -> Result<Module, String> {
 
 type Lines<'a> = std::iter::Peekable<std::iter::Enumerate<std::str::Lines<'a>>>;
 
-/// A function read before the metadata and attribute groups it refers
-/// to. Its sites and locations are ranges of the parser's lists.
+/// A function read before the metadata it refers to. Its sites and
+/// locations are ranges of the parser's lists.
 struct Pending<'a> {
     name: Sym,
     local: bool,
@@ -154,15 +156,14 @@ struct Pending<'a> {
     attributes: &'a str,
     sites: std::ops::Range<usize>,
     locations: std::ops::Range<usize>,
+    cfg: Cfg<Sym>,
 }
 
-struct PendingSite<'a> {
+/// A site before its frames are resolved.
+struct RawSite {
     target: Target,
     dbg: Option<u32>,
-    doomed: bool,
-    /// The call instruction the site is part of, whose attribute groups
-    /// can say it never returns.
-    call: Option<&'a str>,
+    block: u32,
 }
 
 struct Parser<'a> {
@@ -173,48 +174,34 @@ struct Parser<'a> {
     /// Scratch space for the function being read, reused for each.
     body: Body<'a>,
     pending: Vec<Pending<'a>>,
-    pending_sites: Vec<PendingSite<'a>>,
+    sites: Vec<RawSite>,
     pending_locations: Vec<u32>,
     /// Each declaration, with what follows its parameter list.
     declarations: Vec<(Sym, &'a str)>,
 }
 
+/// The function being read. Its lists are reused for each function.
 #[derive(Default)]
 struct Body<'a> {
     blocks: Vec<Block<'a>>,
-    /// Every block's successors, each block's in one run.
+    /// Every block's successors by label, each block's in one run.
     successors: Vec<&'a str>,
-    sites: Vec<RawSite<'a>>,
     locations: Vec<u32>,
     refs: Vec<&'a str>,
     /// The lines of the instruction being read.
     inst: Vec<&'a str>,
-    /// For the control flow analysis: blocks by name, and which are
-    /// doomed.
-    index: FxHashMap<&'a str, usize>,
-    doomed: Vec<bool>,
+    /// The last call of the block being read.
+    last_call: Gate<Sym>,
+    /// Blocks by label, to number the successors.
+    index: FxHashMap<&'a str, u32>,
 }
 
 struct Block<'a> {
     name: &'a str,
     ends: Ending,
     successors: std::ops::Range<usize>,
-}
-
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum Ending {
-    Open,
-    /// `unreachable`, `resume`, or a cleanup that unwinds to the caller.
-    Dead,
-    Branch,
-    Return,
-}
-
-struct RawSite<'a> {
-    block: usize,
-    target: Target,
-    dbg: Option<u32>,
-    call: Option<&'a str>,
+    gate: Gate<Sym>,
+    instructions: u32,
 }
 
 impl<'a> Parser<'a> {
@@ -242,6 +229,7 @@ impl<'a> Parser<'a> {
             .ok_or_else(|| format!("line {line_number}: a define without a name"))?;
         let before_name = &header[..header.find('@').unwrap_or(0)];
         self.body.clear();
+        let sites_start = self.sites.len();
         let mut inst = std::mem::take(&mut self.body.inst);
         let mut closed = false;
         while let Some((_, line)) = lines.next() {
@@ -270,15 +258,6 @@ impl<'a> Parser<'a> {
             return Err(format!("line {line_number}: @{name} has no closing `}}`"));
         }
 
-        self.body.find_doomed_blocks();
-        let sites_start = self.pending_sites.len();
-        self.pending_sites
-            .extend(self.body.sites.iter().map(|raw| PendingSite {
-                target: raw.target,
-                dbg: raw.dbg,
-                doomed: self.body.doomed[raw.block],
-                call: raw.call,
-            }));
         let locations_start = self.pending_locations.len();
         self.body.locations.sort_unstable();
         self.body.locations.dedup();
@@ -287,8 +266,9 @@ impl<'a> Parser<'a> {
             name: self.sym(name),
             local: contains(before_name, " internal ") || contains(before_name, " private "),
             attributes: after_params(header),
-            sites: sites_start..self.pending_sites.len(),
+            sites: sites_start..self.sites.len(),
             locations: locations_start..self.pending_locations.len(),
+            cfg: self.body.cfg(),
         };
         self.pending.push(pending);
         Ok(())
@@ -300,15 +280,14 @@ impl<'a> Parser<'a> {
         let pending = std::mem::take(&mut self.pending);
         let mut functions = Vec::with_capacity(pending.len());
         for f in pending {
-            debug_assert!(f.sites.end <= self.pending_sites.len());
+            debug_assert!(f.sites.end <= self.sites.len());
             debug_assert!(f.locations.end <= self.pending_locations.len());
             let mut sites = Vec::with_capacity(f.sites.len());
-            for s in &self.pending_sites[f.sites] {
-                let noreturn = s.call.is_some_and(|call| self.is_noreturn(call));
+            for s in &self.sites[f.sites] {
                 sites.push(Site {
                     target: s.target,
                     frames: self.meta.frames(s.dbg),
-                    doomed: s.doomed || noreturn,
+                    block: s.block,
                 });
             }
             let locations = self.pending_locations[f.locations]
@@ -318,11 +297,11 @@ impl<'a> Parser<'a> {
             functions.push(Function {
                 name: f.name,
                 local: f.local,
-                noreturn: self.is_noreturn(f.attributes),
                 subprogram: metadata_ref(f.attributes, "!dbg !")
                     .and_then(|id| self.meta.subprogram(id)),
                 sites,
                 locations,
+                cfg: f.cfg,
             });
         }
         let noreturn_declarations = self
@@ -340,7 +319,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Whether attributes, inline or by group, say a function or call
+    /// Whether attributes, inline or by group, say a declared function
     /// never returns.
     fn is_noreturn(&self, attributes: &str) -> bool {
         contains(attributes, " noreturn ")
@@ -352,7 +331,7 @@ impl<'a> Parser<'a> {
         if self.body.blocks.is_empty() {
             self.body.start_block("");
         }
-        let block = self.body.blocks.len() - 1;
+        let block = u32::try_from(self.body.blocks.len() - 1).unwrap_or(u32::MAX);
         let head = strip_assignment(lines[0].trim_start());
         let tail = || lines[1..].iter().map(|l| l.trim_start());
         let dbg = std::iter::once(head)
@@ -360,42 +339,53 @@ impl<'a> Parser<'a> {
             .find_map(|l| metadata_ref(l, "!dbg !"));
         self.body.locations.extend(dbg);
         let opcode = opcode(head);
-        let call = matches!(opcode, "call" | "invoke" | "callbr").then_some(head);
-        let callee = if call.is_some() {
+        let callee = if matches!(opcode, "call" | "invoke" | "callbr") {
             self.call(block, head, dbg)
         } else {
             None
         };
-        self.refs(block, head, callee, dbg, call);
+        self.refs(block, head, callee, dbg);
         for line in tail() {
-            self.refs(block, line, None, dbg, call);
+            self.refs(block, line, None, dbg);
+        }
+        if let Some(b) = self.body.blocks.last_mut() {
+            b.instructions += 1;
         }
         let successors = || std::iter::once(head).chain(tail()).flat_map(labels);
-        let ending = match opcode {
-            "invoke" | "callbr" | "br" | "switch" | "indirectbr" | "catchswitch" | "catchret" => {
-                Ending::Branch
+        let gate = std::mem::take(&mut self.body.last_call);
+        match opcode {
+            "invoke" | "callbr" => self.body.end_block(Ending::Branch, gate, successors()),
+            "br" | "switch" | "indirectbr" | "catchswitch" | "catchret" => {
+                self.body
+                    .end_block(Ending::Branch, Gate::None, successors());
             }
             "cleanupret"
                 if std::iter::once(head)
                     .chain(tail())
                     .any(|l| contains(l, "unwind to caller")) =>
             {
-                Ending::Dead
+                self.body
+                    .end_block(Ending::Unwind, Gate::None, std::iter::empty());
             }
-            "cleanupret" => Ending::Branch,
-            "unreachable" | "resume" => Ending::Dead,
-            "ret" => Ending::Return,
-            _ => return,
-        };
-        if ending == Ending::Branch {
-            self.body.end_block(ending, successors());
-        } else {
-            self.body.end_block(ending, std::iter::empty());
+            "cleanupret" => self
+                .body
+                .end_block(Ending::Branch, Gate::None, successors()),
+            "resume" => self
+                .body
+                .end_block(Ending::Unwind, Gate::None, std::iter::empty()),
+            "unreachable" => self
+                .body
+                .end_block(Ending::Unreachable, gate, std::iter::empty()),
+            "ret" => self
+                .body
+                .end_block(Ending::Return, Gate::None, std::iter::empty()),
+            _ => self.body.last_call = gate,
         }
     }
 
-    /// Adds a call's callee, and returns where it starts in `inst`.
-    fn call(&mut self, block: usize, inst: &'a str, dbg: Option<u32>) -> Option<usize> {
+    /// Adds a call's callee, and returns where it starts in `inst`. Records
+    /// the call as the block's last.
+    fn call(&mut self, block: u32, inst: &'a str, dbg: Option<u32>) -> Option<usize> {
         let callee = find_callee(inst);
         let target = match callee {
             Some((b'@', name, _)) if name.starts_with("llvm.") => None,
@@ -406,25 +396,21 @@ impl<'a> Parser<'a> {
             None if contains(inst, " asm ") => None,
             None => Some(Target::Indirect),
         };
+        self.body.last_call = match target {
+            Some(Target::Call(sym)) => Gate::Callee(sym),
+            Some(Target::Indirect) => Gate::Unknown,
+            // An intrinsic such as `llvm.trap` aborts; whether inline
+            // assembly returns cannot be told.
+            Some(Target::Ref(_)) | None if callee.is_some() => Gate::None,
+            Some(Target::Ref(_)) | None => Gate::Unknown,
+        };
         if let Some(target) = target {
-            self.body.sites.push(RawSite {
-                block,
-                target,
-                dbg,
-                call: Some(inst),
-            });
+            self.sites.push(RawSite { target, dbg, block });
         }
         callee.map(|(_, _, at)| at)
     }
 
-    fn refs(
-        &mut self,
-        block: usize,
-        inst: &'a str,
-        skip: Option<usize>,
-        dbg: Option<u32>,
-        call: Option<&'a str>,
-    ) {
+    fn refs(&mut self, block: u32, inst: &'a str, skip: Option<usize>, dbg: Option<u32>) {
         let mut refs = std::mem::take(&mut self.body.refs);
         refs.clear();
         global_refs(inst, skip, |r| refs.push(r));
@@ -432,23 +418,21 @@ impl<'a> Parser<'a> {
         refs.dedup();
         for &r in &refs {
             let target = Target::Ref(self.sym(r));
-            self.body.sites.push(RawSite {
-                block,
-                target,
-                dbg,
-                call,
-            });
+            self.sites.push(RawSite { target, dbg, block });
         }
         self.body.refs = refs;
     }
 
+    /// Reads a global's definition. None for a declaration of one that
+    /// another module defines, which must not stand in for it.
     fn global(&mut self, line: &'a str) -> Option<Global> {
         let (name, end) = lex::read_name(line, 1);
         let rest = line[end..].strip_prefix(" = ")?;
-        let local = rest
-            .split_ascii_whitespace()
-            .take(4)
-            .any(|w| w == "internal" || w == "private");
+        let linkage = || rest.split_ascii_whitespace().take(4);
+        if linkage().any(|w| w == "external" || w == "extern_weak") {
+            return None;
+        }
+        let local = linkage().any(|w| w == "internal" || w == "private");
         let mut refs = std::mem::take(&mut self.body.refs);
         refs.clear();
         global_refs(rest, None, |r| {
@@ -472,56 +456,62 @@ impl<'a> Body<'a> {
     fn clear(&mut self) {
         self.blocks.clear();
         self.successors.clear();
-        self.sites.clear();
         self.locations.clear();
+        self.last_call = Gate::None;
     }
 
     fn start_block(&mut self, name: &'a str) {
         let at = self.successors.len();
+        self.last_call = Gate::None;
         self.blocks.push(Block {
             name,
             ends: Ending::Open,
             successors: at..at,
+            gate: Gate::None,
+            instructions: 0,
         });
     }
 
-    fn end_block(&mut self, ends: Ending, successors: impl Iterator<Item = &'a str>) {
+    fn end_block(
+        &mut self,
+        ends: Ending,
+        gate: Gate<Sym>,
+        successors: impl Iterator<Item = &'a str>,
+    ) {
         let start = self.successors.len();
         self.successors.extend(successors);
         let end = self.successors.len();
         if let Some(block) = self.blocks.last_mut() {
             block.ends = ends;
             block.successors = start..end;
+            block.gate = gate;
         }
     }
 
-    /// Marks the blocks from which every path ends in `unreachable` or in
-    /// unwinding out of the function, in `self.doomed`. A branch to a
-    /// block that cannot be found counts as a way out, so a parse error
-    /// never hides code.
-    fn find_doomed_blocks(&mut self) {
+    /// The function's control flow, with successors by block number.
+    fn cfg(&mut self) -> Cfg<Sym> {
         self.index.clear();
-        self.index
-            .extend(self.blocks.iter().enumerate().map(|(i, b)| (b.name, i)));
-        self.doomed.clear();
-        self.doomed
-            .extend(self.blocks.iter().map(|b| b.ends == Ending::Dead));
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (i, b) in self.blocks.iter().enumerate() {
-                if self.doomed[i] || b.ends != Ending::Branch || b.successors.is_empty() {
-                    continue;
-                }
-                let all_doomed = self.successors[b.successors.clone()]
-                    .iter()
-                    .all(|s| self.index.get(s).is_some_and(|&t| self.doomed[t]));
-                if all_doomed {
-                    self.doomed[i] = true;
-                    changed = true;
-                }
-            }
+        for (i, b) in self.blocks.iter().enumerate() {
+            self.index
+                .insert(b.name, u32::try_from(i).unwrap_or(cfg::UNKNOWN));
         }
+        let successors = self
+            .successors
+            .iter()
+            .map(|s| self.index.get(s).copied().unwrap_or(cfg::UNKNOWN))
+            .collect();
+        let blocks = self
+            .blocks
+            .iter()
+            .map(|b| cfg::Block {
+                ends: b.ends,
+                successors_start: u32::try_from(b.successors.start).unwrap_or(0),
+                successors_len: u32::try_from(b.successors.len()).unwrap_or(0),
+                gate: b.gate,
+                bare: b.ends == Ending::Unreachable && b.instructions == 1,
+            })
+            .collect();
+        Cfg { blocks, successors }
     }
 }
 
@@ -605,9 +595,14 @@ attributes #9 = { cold noreturn nounwind }
     }
 
     /// Each site of a function as `call name`, `ref name`, or `indirect`,
-    /// with whether it is doomed.
+    /// with whether it is doomed when the functions the module declares
+    /// `noreturn` diverge.
     fn sites(m: &Module, f: usize) -> Vec<(String, bool)> {
-        m.functions[f]
+        let function = &m.functions[f];
+        let doomed = function
+            .cfg
+            .doomed(|sym| m.noreturn_declarations.contains(&sym));
+        function
             .sites
             .iter()
             .map(|s| {
@@ -616,7 +611,7 @@ attributes #9 = { cold noreturn nounwind }
                     Target::Ref(n) => format!("ref {}", m.names[n as usize]),
                     Target::Indirect => "indirect".to_string(),
                 };
-                (target, s.doomed)
+                (target, doomed[s.block as usize])
             })
             .collect()
     }
@@ -698,14 +693,14 @@ attributes #9 = { cold noreturn nounwind }
     }
 
     #[test]
-    fn a_noreturn_call_is_doomed_in_a_live_block() {
+    fn an_unreachable_after_a_call_is_decided_by_the_callee() {
         let m = parse(
-            "define void @f() {\nstart:\n  call void @panic() #9\n  call void @fine()\n  ret void\n}\nattributes #9 = { noreturn }\n",
+            "define void @f(i1 %c) {\nstart:\n  br i1 %c, label %a, label %b\na:\n  call void @panic() #9\n  unreachable\nb:\n  call void @serve()\n  unreachable\n}\ndeclare void @panic() #9\ndeclare void @serve()\nattributes #9 = { noreturn }\n",
         )
         .unwrap();
         assert_eq!(
             sites(&m, 0),
-            strs(&[("call panic", true), ("call fine", false)])
+            strs(&[("call panic", true), ("call serve", false)])
         );
     }
 
@@ -744,6 +739,32 @@ attributes #9 = { cold noreturn nounwind }
         assert_eq!(
             sites(&m, 0),
             strs(&[("call a b", true), ("call drop", true)])
+        );
+    }
+
+    #[test]
+    fn follows_what_inline_assembly_names_and_cleanups_that_continue() {
+        let m = parse(
+            "define void @f() personality ptr @p {\nstart:\n  call void asm sideeffect \"call ${0:c}\", \"s\"(ptr @target)\n  br label %cleanup\ncleanup:\n  %t = cleanuppad within none []\n  cleanupret from %t unwind label %live\nlive:\n  call void @after()\n  ret void\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            sites(&m, 0),
+            strs(&[("ref target", false), ("call after", false)])
+        );
+    }
+
+    #[test]
+    fn a_cycle_of_lexical_blocks_ends() {
+        let m = parse(
+            "define void @f() !dbg !3 {\nstart:\n  call void @g(), !dbg !6\n  ret void\n}\n!1 = !DIFile(filename: \"/a.rs\", directory: \"\")\n!3 = distinct !DISubprogram(name: \"f\", file: !1, line: 1, unit: !9)\n!4 = distinct !DILexicalBlock(scope: !5, file: !1, line: 2)\n!5 = distinct !DILexicalBlock(scope: !4, file: !1, line: 3)\n!6 = !DILocation(line: 4, scope: !4)\n",
+        )
+        .unwrap();
+        let frames = &m.frames[m.functions[0].sites[0].frames.range()];
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            &*frames[0].function, "",
+            "a scope that never reaches a function has none"
         );
     }
 

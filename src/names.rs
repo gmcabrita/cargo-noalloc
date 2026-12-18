@@ -45,6 +45,16 @@ pub fn is_allocator(display: &str) -> bool {
     ) && (display == last || display.starts_with("__rustc::"))
 }
 
+/// The shims rustc generates for the global allocator. Every build's
+/// standard library calls them, unlike C's allocator, which it also calls.
+pub fn is_rust_allocator(display: &str) -> bool {
+    is_allocator(display)
+        && display
+            .rsplit("::")
+            .next()
+            .is_some_and(|l| l.starts_with("__rust_"))
+}
+
 /// Allocator shims rustc generates at link time that never allocate, so
 /// that their missing code is not taken for code noalloc failed to find.
 pub fn is_inert_shim(display: &str) -> bool {
@@ -133,6 +143,10 @@ mod tests {
             "_RNvCs6dWlJzLIJ2Z_7___rustc14___rust_realloc"
         )));
         assert!(is_allocator("malloc"));
+        assert!(!is_rust_allocator("malloc"));
+        assert!(is_rust_allocator(&display(
+            "_RNvCs6dWlJzLIJ2Z_7___rustc12___rust_alloc"
+        )));
         assert!(!is_allocator(&display(
             "_RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc"
         )));
