@@ -9,7 +9,7 @@ tree of each one, through your dependencies and the standard library,
 down to the allocator.
 
 ```
-cargo install --locked --git https://github.com/gmcabrita/cargo-noalloc
+cargo install --locked cargo-noalloc
 ```
 
 It builds with Rust 1.88 or later and runs on stable Rust. CI runs its
