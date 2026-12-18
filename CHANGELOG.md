@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.0.1 (2026-12-18)
 
 The first release: a port to Rust of the checker of
 [noalloc](https://github.com/theconsensuslabs/noalloc).
