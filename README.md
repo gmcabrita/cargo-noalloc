@@ -1,7 +1,6 @@
 # cargo-noalloc
 
-A port to Rust of [noalloc](https://github.com/theconsensuslabs/noalloc),
-which checks that Go functions do not allocate on the heap.
+A port to Rust of [noalloc](https://github.com/theconsensuslabs/noalloc).
 
 It's one thing to write code that doesn't allocate on the heap. It's
 another to keep it that way as the code changes. With `cargo noalloc`
@@ -64,10 +63,10 @@ an inlined call still is, on the line that made the call.
 flowchart LR
     cargo["cargo build<br/>(rustc wrapper adds<br/>--emit=llvm-ir)"] --> ir["LLVM IR of every crate:<br/>calls, references,<br/>inlined source frames"]
     sysroot["std rlibs<br/>(precompiled)"] --> obj["object files:<br/>relocations"]
-    ir --> graph["one call graph"]
-    obj --> graph
+    ir --> calls["one call graph"]
+    obj --> calls
     src["// noalloc: comments"] --> roots["roots and<br/>exemptions"]
-    graph --> check["walk from each root;<br/>skip panic-only paths"]
+    calls --> check["walk from each root;<br/>skip panic-only paths"]
     roots --> check
     check --> out["file:line: function: reason"]
 ```
