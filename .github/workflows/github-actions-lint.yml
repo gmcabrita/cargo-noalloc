@@ -2,8 +2,6 @@ name: GitHub Actions lint
 
 on:
   pull_request:
-    paths:
-      - ".github/**"
 
 permissions:
   contents: read
