@@ -498,6 +498,87 @@ mod tests {
         );
     }
 
+    /// A fresh directory for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("cargo-noalloc-{}", std::process::id()))
+            .join(name);
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_compile_replaces_its_last_ir_and_records_its_target() {
+        let dir = scratch("prepare");
+        for old in ["demo-0a1b.ll", "demo-0a1b.demo.abc-cgu.0.ll"] {
+            std::fs::write(dir.join(old), "old").unwrap();
+        }
+        let other = dir.join("demo-0a1b2.ll");
+        std::fs::write(&other, "another compile").unwrap();
+        let stem = dir.join("demo-0a1b");
+        prepare(&Compile {
+            stem: stem.clone(),
+            target: Some("x86_64-pc-windows-msvc".into()),
+        })
+        .unwrap();
+        assert!(ir_files_for(&stem).is_empty());
+        assert!(other.exists());
+        let target = std::fs::read_to_string(target_file(&stem)).unwrap();
+        assert_eq!(target, "x86_64-pc-windows-msvc");
+    }
+
+    /// Runs the wrapper around a stand-in for rustc that records its
+    /// arguments and exits with `code`.
+    #[cfg(unix)]
+    fn wrap_fake_rustc(dir: &Path, args: &[&str], code: i32) -> (i32, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let rustc = dir.join("rustc");
+        let log = dir.join("args");
+        std::fs::write(
+            &rustc,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\nexit {code}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut all = vec![rustc.into_os_string()];
+        all.extend(args.iter().map(OsString::from));
+        let status = wrap(all);
+        (status, std::fs::read_to_string(log).unwrap_or_default())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_asks_rustc_for_ir_and_passes_its_exit_code_on() {
+        let dir = scratch("wrap");
+        let out = dir.display().to_string();
+        let (code, args) = wrap_fake_rustc(
+            &dir,
+            &["--crate-name", "demo", "--emit=link", "--out-dir", &out],
+            3,
+        );
+        assert_eq!(code, 3);
+        assert!(args.trim_end().ends_with("--emit=llvm-ir"), "{args}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("demo.noalloc-target")).unwrap(),
+            ""
+        );
+
+        let (code, args) = wrap_fake_rustc(&dir, &["-vV"], 0);
+        assert_eq!(code, 0);
+        assert_eq!(args.trim_end(), "-vV");
+    }
+
+    #[test]
+    fn the_wrapper_needs_rustc() {
+        assert_eq!(wrap(Vec::new()), 2);
+    }
+
     #[test]
     fn leaves_proc_macros_and_queries_alone() {
         let proc_macro = os(&[
