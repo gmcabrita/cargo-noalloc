@@ -12,27 +12,17 @@
 //! - `error`: it allocates only to build an error, which ends the request.
 //!   The check cannot see whether a caller drops the error and goes on.
 
-use std::path::PathBuf;
+use crate::hash::FxHashSet;
 
 const KINDS: &[&str] = &["amortized", "measured", "debug", "profiling", "error"];
 
 #[derive(Debug, Default)]
 pub struct Allowlist {
-    exact: std::collections::HashSet<String>,
+    exact: FxHashSet<String>,
     prefixes: Vec<String>,
 }
 
 impl Allowlist {
-    pub fn load(&mut self, files: &[PathBuf]) -> Result<(), String> {
-        for file in files {
-            let text =
-                std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-            self.add(&text)
-                .map_err(|(line, e)| format!("{}:{line}: {e}", file.display()))?;
-        }
-        Ok(())
-    }
-
     pub fn add(&mut self, text: &str) -> Result<(), (usize, String)> {
         for (i, line) in text.lines().enumerate() {
             let line = line.trim();

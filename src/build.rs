@@ -2,20 +2,26 @@
 //! finds the IR files of the build.
 //!
 //! cargo runs this executable as its `RUSTC_WRAPPER`, which adds
-//! `--emit=llvm-ir` to each compile and deletes the IR of the crate's last
-//! compile first, so a crate's IR files are always from one compile. The
-//! build goes to its own target directory, so it never invalidates the
-//! normal build's cache.
+//! `--emit=llvm-ir` to each compile, and records the target the compile
+//! is for next to its IR. It deletes both from the crate's last compile
+//! first, so a crate's IR files are always from one compile. The build
+//! goes to its own target directory, so it never invalidates the normal
+//! build's cache.
 
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+use crate::hash::FxHashMap;
+use crate::paths::canonical;
+
 /// Set in the environment of the wrapper so it knows to act as one.
 pub const WRAPPER_ENV: &str = "CARGO_NOALLOC_WRAPPER";
+
+/// Added to a compile's stem for the file that records its target.
+const TARGET_SUFFIX: &str = ".noalloc-target";
 
 pub struct Workspace {
     pub root: PathBuf,
@@ -34,6 +40,8 @@ pub struct Options {
 
 pub struct Output {
     pub ir_files: Vec<PathBuf>,
+    /// The target every crate was compiled for; None for the host.
+    pub target: Option<String>,
 }
 
 fn cargo() -> OsString {
@@ -55,18 +63,21 @@ pub fn workspace(options: &Options) -> Result<Workspace, String> {
     }
     let meta: Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("reading cargo metadata: {e}"))?;
-    let path = |v: &Value| PathBuf::from(v.as_str().unwrap_or_default());
+    let path = |v: &Value| v.as_str().map(PathBuf::from);
     let members = meta["packages"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|p| Some(path(&p["manifest_path"]).parent()?.to_path_buf()))
+        .filter_map(|p| Some(path(&p["manifest_path"])?.parent()?.to_path_buf()))
         .map(|p| canonical(&p))
         .collect();
     Ok(Workspace {
-        root: canonical(&path(&meta["workspace_root"])),
+        root: canonical(
+            &path(&meta["workspace_root"]).ok_or("cargo metadata has no workspace_root")?,
+        ),
         members,
-        target_dir: path(&meta["target_directory"]),
+        target_dir: path(&meta["target_directory"])
+            .ok_or("cargo metadata has no target_directory")?,
     })
 }
 
@@ -79,25 +90,62 @@ pub fn build(options: &Options, ws: &Workspace) -> Result<Output, String> {
         return Err("cargo build failed".into());
     }
 
-    let mut ir_files = Vec::new();
-    let mut executables = Vec::new();
+    let mut stems = Vec::new();
+    let mut linked = Vec::new();
     for artifact in out.stdout.split(|&b| b == b'\n').filter_map(artifact) {
         match artifact {
-            Artifact::Library { stem } => ir_files.extend(ir_files_for(&stem)),
-            Artifact::Executable { crate_name, path } => executables.push((crate_name, path)),
+            Artifact::Library { crate_name, stem } => stems.push((crate_name, stem)),
+            Artifact::Linked { crate_name, files } => linked.push((crate_name, files)),
         }
     }
-    if !executables.is_empty() {
+    if !linked.is_empty() {
         let index = ir_index(&target_dir);
-        for (crate_name, exe) in executables {
-            if let Some(stem) = executable_stem(&index, &crate_name, &exe) {
-                ir_files.extend(ir_files_for(&stem));
-            }
+        for (crate_name, files) in linked {
+            let stem = linked_stem(&index, &crate_name, &files)
+                .ok_or_else(|| missing_ir(&crate_name, &target_dir))?;
+            stems.push((crate_name, stem));
+        }
+    }
+
+    let mut ir_files = Vec::new();
+    let mut targets = Vec::new();
+    for (crate_name, stem) in &stems {
+        let files = ir_files_for(stem);
+        if files.is_empty() {
+            return Err(missing_ir(crate_name, &target_dir));
+        }
+        ir_files.extend(files);
+        let target = std::fs::read_to_string(target_file(stem)).map_err(|_| {
+            format!(
+                "crate `{crate_name}` was built by another version of cargo-noalloc; delete {} and run again",
+                target_dir.display()
+            )
+        })?;
+        if !targets.contains(&target) {
+            targets.push(target);
         }
     }
     ir_files.sort();
     ir_files.dedup();
-    Ok(Output { ir_files })
+    let target = match targets.as_slice() {
+        [] => options.target.clone(),
+        [t] if t.is_empty() => None,
+        [t] => Some(t.clone()),
+        _ => {
+            return Err(format!(
+                "the build compiled for more than one target ({}); check one at a time with --target",
+                targets.join(", ")
+            ));
+        }
+    };
+    Ok(Output { ir_files, target })
+}
+
+fn missing_ir(crate_name: &str, target_dir: &Path) -> String {
+    format!(
+        "found no LLVM IR for crate `{crate_name}`; a build cache may have restored it without running rustc. Delete {} and run again",
+        target_dir.display()
+    )
 }
 
 fn build_command(options: &Options, target_dir: &Path) -> Result<Command, String> {
@@ -136,9 +184,14 @@ fn build_command(options: &Options, target_dir: &Path) -> Result<Command, String
 #[derive(Debug, PartialEq, Eq)]
 enum Artifact {
     /// A library, by the stem its IR files are named after.
-    Library { stem: PathBuf },
-    /// An executable, whose IR files have to be found by its contents.
-    Executable { crate_name: String, path: PathBuf },
+    Library { crate_name: String, stem: PathBuf },
+    /// An executable, or a `cdylib` or `staticlib`: cargo reports only
+    /// the files it copied out of the build, so its IR files have to be
+    /// found by their contents.
+    Linked {
+        crate_name: String,
+        files: Vec<PathBuf>,
+    },
 }
 
 /// Reads one line of cargo's JSON messages.
@@ -155,19 +208,20 @@ fn artifact(line: &[u8]) -> Option<Artifact> {
         return None;
     }
     let crate_name = msg["target"]["name"].as_str()?.replace('-', "_");
-    let stem = msg["filenames"]
+    let files: Vec<PathBuf> = msg["filenames"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .find_map(|f| hashed_library_stem(Path::new(f), &crate_name));
-    match stem {
-        Some(stem) => Some(Artifact::Library { stem }),
-        None => Some(Artifact::Executable {
-            crate_name,
-            path: PathBuf::from(msg["executable"].as_str()?),
-        }),
-    }
+        .map(PathBuf::from)
+        .collect();
+    let stem = files
+        .iter()
+        .find_map(|f| hashed_library_stem(f, &crate_name));
+    Some(match stem {
+        Some(stem) => Artifact::Library { crate_name, stem },
+        None => Artifact::Linked { crate_name, files },
+    })
 }
 
 /// For `.../libname-hash.rmeta` or `.rlib`, the path `.../name-hash`
@@ -182,22 +236,26 @@ fn hashed_library_stem(path: &Path, crate_name: &str) -> Option<PathBuf> {
     Some(path.with_file_name(stem))
 }
 
+fn target_file(stem: &Path) -> PathBuf {
+    let mut path = stem.as_os_str().to_owned();
+    path.push(TARGET_SUFFIX);
+    PathBuf::from(path)
+}
+
 /// The IR files of one compile: `name-hash.ll`, or one per codegen unit.
 fn ir_files_for(stem: &Path) -> Vec<PathBuf> {
-    let Some(dir) = stem.parent() else {
-        return Vec::new();
-    };
-    let Some(prefix) = stem.file_name().and_then(|s| s.to_str()) else {
+    let (Some(dir), Some(prefix)) = (stem.parent(), stem.file_name().and_then(OsStr::to_str))
+    else {
         return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     entries
-        .filter_map(|e| e.ok())
+        .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            let Some(name) = p.file_name().and_then(OsStr::to_str) else {
                 return false;
             };
             name.strip_prefix(prefix)
@@ -206,27 +264,26 @@ fn ir_files_for(stem: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every directory under the target directory that holds IR files, by
-/// the crate names of the files.
-fn ir_index(target_dir: &Path) -> HashMap<String, Vec<PathBuf>> {
-    let mut index: HashMap<String, Vec<PathBuf>> = HashMap::new();
+/// Every compile under the target directory that wrote IR, by crate name.
+fn ir_index(target_dir: &Path) -> FxHashMap<String, Vec<PathBuf>> {
+    let mut index: FxHashMap<String, Vec<PathBuf>> = FxHashMap::default();
     let mut dirs = vec![target_dir.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for e in entries.filter_map(|e| e.ok()) {
+        for e in entries.filter_map(Result::ok) {
             let path = e.path();
             if e.file_type().is_ok_and(|t| t.is_dir()) {
                 if !matches!(
-                    path.file_name().and_then(|n| n.to_str()),
+                    path.file_name().and_then(OsStr::to_str),
                     Some("incremental" | ".fingerprint" | "fingerprint")
                 ) {
                     dirs.push(path);
                 }
                 continue;
             }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            let Some(name) = path.file_name().and_then(OsStr::to_str) else {
                 continue;
             };
             // `name-hash.ll`, `name.ll` in a directory of its own, or either
@@ -245,25 +302,34 @@ fn ir_index(target_dir: &Path) -> HashMap<String, Vec<PathBuf>> {
     index
 }
 
-/// The stem of the compile that produced an executable cargo copied or
-/// linked out of its build directory: the one whose output is the same
-/// file, or a file with the same bytes.
-fn executable_stem(
-    index: &HashMap<String, Vec<PathBuf>>,
+/// The stem of the compile that produced a file cargo copied or linked out
+/// of its build directory: the one whose output is the same file, or a
+/// file with the same bytes.
+fn linked_stem(
+    index: &FxHashMap<String, Vec<PathBuf>>,
     crate_name: &str,
-    exe: &Path,
+    files: &[PathBuf],
 ) -> Option<PathBuf> {
-    index
-        .get(crate_name)?
-        .iter()
-        .find(|stem| {
-            let candidate = match exe.extension() {
-                Some(ext) => stem.with_extension(ext),
-                None => stem.to_path_buf(),
-            };
-            same_file(&candidate, exe)
-        })
-        .cloned()
+    let stems = index.get(crate_name)?;
+    files.iter().find_map(|file| {
+        stems
+            .iter()
+            .find(|stem| outputs(stem, file).iter().any(|c| same_file(c, file)))
+            .cloned()
+    })
+}
+
+/// Where a compile with this stem writes the kind of file `like` is:
+/// `name-hash.ext`, or `libname-hash.ext` for a library.
+fn outputs(stem: &Path, like: &Path) -> [PathBuf; 2] {
+    let plain = match like.extension() {
+        Some(ext) => stem.with_extension(ext),
+        None => stem.to_path_buf(),
+    };
+    let mut lib = OsString::from("lib");
+    lib.push(plain.file_name().unwrap_or_default());
+    let lib = plain.with_file_name(lib);
+    [plain, lib]
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -278,10 +344,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
         }
     }
     ma.len() == mb.len() && std::fs::read(a).ok() == std::fs::read(b).ok()
-}
-
-pub fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The standard library's rlibs for a target.
@@ -312,7 +374,7 @@ pub fn std_rlibs(target: Option<&str>) -> Result<Vec<PathBuf>, String> {
         .join("lib");
     let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut rlibs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
+        .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "rlib"))
         .collect();
@@ -321,7 +383,7 @@ pub fn std_rlibs(target: Option<&str>) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Runs rustc for cargo, adding `--emit=llvm-ir` to each compile of a
-/// crate that ends up in the program.
+/// crate that ends up in the program, and recording its target.
 pub fn wrap(args: Vec<OsString>) -> i32 {
     let Some((rustc, args)) = args.split_first() else {
         eprintln!("cargo-noalloc: wrapper run without rustc");
@@ -329,15 +391,10 @@ pub fn wrap(args: Vec<OsString>) -> i32 {
     };
     let mut cmd = Command::new(rustc);
     cmd.args(args);
-    if let Some(stem) = compile_stem(args) {
-        for old in ir_files_for(&stem) {
-            // IR left from an earlier compile would mix with this one's.
-            if let Err(e) = std::fs::remove_file(&old)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("cargo-noalloc: removing {}: {e}", old.display());
-                return 2;
-            }
+    if let Some(compile) = compile(args) {
+        if let Err(e) = prepare(&compile) {
+            eprintln!("cargo-noalloc: {e}");
+            return 2;
         }
         cmd.arg("--emit=llvm-ir");
     }
@@ -350,9 +407,32 @@ pub fn wrap(args: Vec<OsString>) -> i32 {
     }
 }
 
-/// For a compile that produces code for the program, where rustc writes
-/// its outputs: `out-dir/crate-name` plus cargo's extra filename.
-fn compile_stem(args: &[OsString]) -> Option<PathBuf> {
+/// Deletes the IR of the crate's last compile, which would otherwise mix
+/// with this one's, and records the target of this one.
+fn prepare(compile: &Compile) -> Result<(), String> {
+    for old in ir_files_for(&compile.stem) {
+        if let Err(e) = std::fs::remove_file(&old)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("removing {}: {e}", old.display()));
+        }
+    }
+    let file = target_file(&compile.stem);
+    std::fs::write(&file, compile.target.as_deref().unwrap_or(""))
+        .map_err(|e| format!("writing {}: {e}", file.display()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Compile {
+    /// Where rustc writes its outputs: `out-dir/crate-name` plus cargo's
+    /// extra filename.
+    stem: PathBuf,
+    target: Option<String>,
+}
+
+/// A compile that produces code, as opposed to a query such as `-vV` or
+/// a proc macro, which runs inside the compiler.
+fn compile(args: &[OsString]) -> Option<Compile> {
     let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
     let value = |flag: &str| -> Option<&str> {
         args.iter().enumerate().find_map(|(i, a)| {
@@ -364,10 +444,8 @@ fn compile_stem(args: &[OsString]) -> Option<PathBuf> {
         })
     };
     let crate_name = value("--crate-name")?;
-    if crate_name.starts_with("build_script_") || value("--crate-type") == Some("proc-macro") {
-        return None;
-    }
-    if !args.iter().any(|a| a.starts_with("--emit")) {
+    if value("--crate-type") == Some("proc-macro") || !args.iter().any(|a| a.starts_with("--emit"))
+    {
         return None;
     }
     let out_dir = value("--out-dir")?;
@@ -383,16 +461,23 @@ fn compile_stem(args: &[OsString]) -> Option<PathBuf> {
             c.strip_prefix("extra-filename=")
         })
         .unwrap_or("");
-    Some(Path::new(out_dir).join(format!("{crate_name}{extra}")))
+    Some(Compile {
+        stem: Path::new(out_dir).join(format!("{crate_name}{extra}")),
+        target: value("--target").map(str::to_string),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
     #[test]
-    fn names_a_compiles_outputs() {
-        let args: Vec<OsString> = [
+    fn names_a_compiles_outputs_and_target() {
+        let args = os(&[
             "--crate-name",
             "demo",
             "--edition=2024",
@@ -401,28 +486,31 @@ mod tests {
             "extra-filename=-0a1b",
             "--out-dir",
             "/t/out",
-        ]
-        .iter()
-        .map(OsString::from)
-        .collect();
-        assert_eq!(compile_stem(&args), Some(PathBuf::from("/t/out/demo-0a1b")));
+            "--target",
+            "x86_64-pc-windows-msvc",
+        ]);
+        assert_eq!(
+            compile(&args),
+            Some(Compile {
+                stem: PathBuf::from("/t/out/demo-0a1b"),
+                target: Some("x86_64-pc-windows-msvc".into()),
+            })
+        );
     }
 
     #[test]
-    fn leaves_build_scripts_and_queries_alone() {
-        let script: Vec<OsString> = [
+    fn leaves_proc_macros_and_queries_alone() {
+        let proc_macro = os(&[
             "--crate-name",
-            "build_script_build",
+            "derive",
+            "--crate-type",
+            "proc-macro",
             "--emit=link",
             "--out-dir",
             "/t",
-        ]
-        .iter()
-        .map(OsString::from)
-        .collect();
-        assert_eq!(compile_stem(&script), None);
-        let query: Vec<OsString> = ["-vV"].iter().map(OsString::from).collect();
-        assert_eq!(compile_stem(&query), None);
+        ]);
+        assert_eq!(compile(&proc_macro), None);
+        assert_eq!(compile(&os(&["-vV"])), None);
     }
 
     #[test]
@@ -431,15 +519,16 @@ mod tests {
         assert_eq!(
             artifact(lib),
             Some(Artifact::Library {
+                crate_name: "my_crate".into(),
                 stem: PathBuf::from("/t/deps/my_crate-0a1b")
             })
         );
-        let bin = br#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"app"},"filenames":["/t/app"],"executable":"/t/app"}"#;
+        let cdylib = br#"{"reason":"compiler-artifact","target":{"kind":["cdylib"],"name":"c"},"filenames":["/t/libc.dylib"],"executable":null}"#;
         assert_eq!(
-            artifact(bin),
-            Some(Artifact::Executable {
-                crate_name: "app".into(),
-                path: PathBuf::from("/t/app")
+            artifact(cdylib),
+            Some(Artifact::Linked {
+                crate_name: "c".into(),
+                files: vec![PathBuf::from("/t/libc.dylib")]
             })
         );
         let script = br#"{"reason":"compiler-artifact","target":{"kind":["custom-build"],"name":"build-script-build"},"filenames":["/t/build-script-build"],"executable":"/t/build-script-build"}"#;
@@ -451,14 +540,9 @@ mod tests {
     }
 
     #[test]
-    fn finds_a_librarys_stem() {
-        assert_eq!(
-            hashed_library_stem(Path::new("/t/out/libmy_crate-0a1b.rmeta"), "my_crate"),
-            Some(PathBuf::from("/t/out/my_crate-0a1b"))
-        );
-        assert_eq!(
-            hashed_library_stem(Path::new("/t/libmy_crate.rlib"), "my_crate"),
-            None
-        );
+    fn a_linked_file_has_plain_and_library_names() {
+        let [plain, lib] = outputs(Path::new("/t/deps/c-0a1b"), Path::new("/t/libc.dylib"));
+        assert_eq!(plain, PathBuf::from("/t/deps/c-0a1b.dylib"));
+        assert_eq!(lib, PathBuf::from("/t/deps/libc-0a1b.dylib"));
     }
 }

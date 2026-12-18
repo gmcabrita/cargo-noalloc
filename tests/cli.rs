@@ -81,7 +81,7 @@ fn reports_each_allocating_line_reachable_from_a_root() {
             "src/lib.rs:76: patterns::fails: calls alloc::fmt::format",
             "src/lib.rs:98: patterns::writes_to_string: passes <alloc::string::String as core::fmt::Write>::write_fmt, which allocates",
             "src/lib.rs:118: patterns::helper: calls alloc::vec::from_elem::<u64>",
-            "src/lib.rs:124: patterns::generic::<u8>: passes <alloc::string::String as core::fmt::Write>::write_fmt, which allocates",
+            "src/lib.rs:124: patterns::generic::<&str>: passes <alloc::string::String as core::fmt::Write>::write_fmt, which allocates",
             "src/lib.rs:140: patterns::boxes_escaping: calls <alloc::boxed::Box<u64>>::new",
             "src/lib.rs:150: exemption lets nothing through; delete it",
         ]
@@ -228,5 +228,178 @@ fn an_unknown_option_cannot_run() {
         run.stderr.contains("unknown option --frobnicate"),
         "{}",
         run.stderr
+    );
+}
+
+fn write(dir: &Path, file: &str, text: &str) {
+    let path = dir.join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn checks_a_cdylib() {
+    let dir = scratch("cdylib");
+    write(
+        &dir,
+        "Cargo.toml",
+        "[package]\nname = \"small\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[workspace]\n",
+    );
+    write(
+        &dir,
+        "src/lib.rs",
+        "// noalloc:root\n#[unsafe(no_mangle)]\npub extern \"C\" fn grow(n: u64) -> usize {\n    let mut v = Vec::new();\n    v.push(n);\n    std::hint::black_box(&mut v).len()\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "src/lib.rs:5: grow: calls <alloc::vec::Vec<u64>>::push\n"
+    );
+}
+
+#[test]
+fn a_root_without_compiled_code_cannot_run() {
+    let dir = scratch("uncompiled");
+    write(
+        &dir,
+        "src/lib.rs",
+        "// noalloc:root\npub fn generic<T: Clone>(v: &mut Vec<T>, x: T) {\n    v.push(x);\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(
+        run.stderr
+            .contains("src/lib.rs:2: this root has no compiled code"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_workspace_without_roots_cannot_run() {
+    let dir = scratch("rootless");
+    write(
+        &dir,
+        "src/lib.rs",
+        "pub fn f(v: &mut Vec<u64>) {\n    v.push(1);\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(
+        run.stderr.contains("no `// noalloc:root` functions found"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn bad_inputs_stop_the_check_before_the_build() {
+    let dir = scratch("inputs");
+    write(&dir, "noalloc.txt", "# nothing yet\n");
+    let run = noalloc(&dir, &["--baseline", "noalloc.txt", "--start"]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(run.stderr.contains("noalloc.txt exists"), "{}", run.stderr);
+
+    write(&dir, "noalloc.txt", "src/lib.rs | f\n");
+    let run = noalloc(&dir, &["--baseline", "noalloc.txt"]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(run.stderr.contains("noalloc.txt: line 1"), "{}", run.stderr);
+
+    let run = noalloc(&dir, &["--allow", "missing.txt"]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(run.stderr.contains("missing.txt"), "{}", run.stderr);
+    assert!(!dir.join("target").exists(), "built before checking inputs");
+}
+
+#[test]
+fn a_dependency_outside_the_workspace_is_judged_as_a_whole() {
+    let dir = scratch("external");
+    let lib = dir.with_file_name("external-lib");
+    if let Err(e) = std::fs::remove_dir_all(&lib) {
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+    }
+    write(
+        &lib,
+        "Cargo.toml",
+        "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &lib,
+        "src/lib.rs",
+        "#[inline(never)]\npub fn render(n: u64) -> String {\n    n.to_string()\n}\n",
+    );
+    write(
+        &dir,
+        "Cargo.toml",
+        "[package]\nname = \"small\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nlib = { path = \"../external-lib\" }\n\n[workspace]\n",
+    );
+    write(
+        &dir,
+        "src/lib.rs",
+        "// noalloc:root\npub fn handle(n: u64) -> usize {\n    lib::render(n).len()\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "src/lib.rs:3: small::handle: calls lib::render\n"
+    );
+}
+
+#[test]
+fn prune_keeps_the_allocations_that_remain() {
+    let dir = scratch("prune");
+    write(
+        &dir,
+        "src/lib.rs",
+        "// noalloc:root\npub fn handle(v: &mut Vec<u64>, s: &mut String, x: u64) -> u64 {\n    v.push(x);\n    s.push('a');\n    v.iter().sum()\n}\n",
+    );
+    let run = noalloc(&dir, &["--baseline", "noalloc.txt", "--start"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+
+    // One allocation fixed, one left, one new.
+    write(
+        &dir,
+        "src/lib.rs",
+        "// noalloc:root\npub fn handle(v: &mut Vec<u64>, s: &mut String, x: u64) -> u64 {\n    v.push(x);\n    v.reserve(4);\n    v.iter().sum()\n}\n",
+    );
+    let run = noalloc(&dir, &["--baseline", "noalloc.txt", "--prune"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "src/lib.rs:4: small::handle: calls <alloc::vec::Vec<u64>>::reserve\n"
+    );
+    let baseline = std::fs::read_to_string(dir.join("noalloc.txt")).unwrap();
+    assert!(baseline.contains("| v.push(x);"), "{baseline}");
+    assert!(!baseline.contains("s.push('a')"), "{baseline}");
+}
+
+#[test]
+fn report_lists_the_allowlist_lines_used() {
+    let dir = scratch("allow-report");
+    write(
+        &dir,
+        "allow.txt",
+        "amortized: <alloc::vec::Vec<u64>>::push\n",
+    );
+    let run = noalloc(&dir, &["--allow", "allow.txt", "--report"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout, "allowlist used: <alloc::vec::Vec<u64>>::push\n");
+}
+
+#[test]
+fn a_stale_exemption_is_reported_on_its_comment() {
+    let dir = scratch("stale-exemption");
+    write(
+        &dir,
+        "src/lib.rs",
+        "// noalloc:root\npub fn handle(v: &[u64]) -> u64 {\n    // noalloc:exempt startup: nothing here allocates\n    v.iter().sum()\n}\n",
+    );
+    let run = noalloc(&dir, &[]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "src/lib.rs:3: exemption lets nothing through; delete it\n"
     );
 }

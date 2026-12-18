@@ -19,19 +19,40 @@ These rules need judgment, so no lint checks them.
   false one. When the build, the IR, or the standard library's object code
   is not what the check expects, stop with exit code 2 and a message that
   names what was missing, as `compile` in `src/lib.rs` does when it finds
-  no allocator.
+  no allocator and `build::build` does for a crate without IR. When code
+  cannot be read, take it to allocate, as a missing Rust function does.
 - **Keep the functional core pure.** `ir`, `objects`, `program`,
-  `analysis`, `directives`, `allowlist`, `baseline`, `cli`, and `names`
-  take data and return data. Only `build` and `lib.rs` run processes and
-  touch the file system.
+  `analysis`, `directives`, `allowlist`, `baseline`, `cli`, `names`, and
+  `hash` take data and return data. Only `build`, `paths`, `report`, and
+  `lib.rs` run processes, read files, or write output.
+- **Bound every loop that follows data.** A walk along metadata or a call
+  path stops at a named limit, such as `INLINE_DEPTH_MAX` in
+  `src/ir/metadata.rs` and `PATH_STEPS_MAX` in `src/analysis.rs`, so
+  malformed input cannot hang the check. A fixpoint loop must mark one more
+  item on each pass.
+- **Assert invariants with `debug_assert!`.** Assert what a function
+  relies on and what it promises when the check is cheap: that ranges fit
+  the lists they index, that results come back in the order given. Prefer
+  a type that cannot hold the invalid state, such as `program::Target` over
+  an optional node and a flag.
+- **Avoid allocations on the paths that scale with the IR.** The IR of a
+  workspace runs to hundreds of megabytes. Borrow from the text, reuse
+  scratch buffers across functions and files, intern names once per module,
+  and keep symbols mangled until they are shown. Measure with
+  `samply record` on a workspace with real dependencies before and after a
+  change to parsing, linking, or analysis.
+- **Never print from worker threads.** `main` holds the stderr lock for the
+  whole run, so `eprintln!` on another thread blocks forever. Return errors
+  instead.
 - **Print paths with `/`.** Output and baselines must read the same on every
   platform, so a baseline written on macOS still matches on Windows.
 - **Keep branching in the parent function.** When a function nears 70
   lines, split it so the parent holds the control flow and leaf functions
   compute values.
 - **Test through the command line for behavior a user sees.** The fixture
-  crates in `tests/fixtures` pin what `cargo noalloc` prints for real
-  compiler output. Unit tests on hand-written IR pin the parser and the
+  crates in `tests/fixtures` and the scratch crates in `tests/cli.rs` pin
+  what `cargo noalloc` prints for real compiler output. Unit tests on
+  hand-written IR and object files pin the parser, the linker, and the
   analysis.
 - **Names depend on the toolchain.** Symbol names, and so allowlists and
   baselines, follow the symbol mangling of the toolchain's standard

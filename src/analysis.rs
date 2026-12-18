@@ -7,38 +7,57 @@
 //! reported when anything it can reach calls the allocator. Anything that
 //! only runs on the way to a panic or abort is skipped.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
+use crate::hash::{FxHashMap, FxHashSet};
 use crate::ir::Frame;
 use crate::names;
-use crate::program::{Kind, Node, NodeId, Program, Site};
+use crate::program::{Kind, Node, NodeId, Program, Site, Target};
+
+/// Steps of a call path to print before cutting it short.
+const PATH_STEPS_MAX: usize = 64;
+
+/// A line of a source file.
+pub type Line = (Arc<str>, u32);
 
 pub struct Input<'a> {
     pub program: &'a Program,
     pub roots: &'a [NodeId],
-    /// Whether a source file belongs to the workspace.
-    pub local_file: &'a dyn Fn(&str) -> bool,
+    /// The source files that belong to the workspace.
+    pub local_files: &'a FxHashSet<Arc<str>>,
     /// Lines whose allocations, and whatever they call, are allowed.
-    pub exempt: &'a HashSet<(String, u32)>,
+    pub exempt: &'a FxHashSet<Line>,
     /// Functions outside the workspace to take as allocating nothing.
     pub allowed: &'a dyn Fn(&str) -> bool,
+}
+
+impl Input<'_> {
+    fn is_local(&self, file: &str) -> bool {
+        self.local_files.contains(file)
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub findings: Vec<Finding>,
     /// Each exempt line the check reached, with what it let through.
-    pub exemptions: BTreeMap<(String, u32), BTreeSet<Reason>>,
+    pub exemptions: BTreeMap<Line, BTreeSet<Reason>>,
     /// Allowlisted functions the check relied on.
     pub allowed_used: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
-    pub file: String,
+    pub file: Arc<str>,
     pub line: u32,
-    pub function: String,
-    pub reasons: BTreeSet<Reason>,
+    /// The symbol of the function the line belongs to. Of a generic
+    /// function's instances, the first by symbol, so the output does not
+    /// depend on the order the check meets them in.
+    pub function: Arc<str>,
+    /// Each reason, with the call path from its callee to the allocator
+    /// for a call.
+    pub reasons: BTreeMap<Reason, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,12 +65,7 @@ pub enum Reason {
     /// Calls the allocator directly.
     Allocates,
     /// Calls, or passes along, a function that can reach the allocator.
-    /// `path` runs from that function to the allocator.
-    Calls {
-        callee: String,
-        by_reference: bool,
-        path: Vec<String>,
-    },
+    Calls { callee: String, by_reference: bool },
     /// Calls a function through a pointer the check cannot follow.
     Indirect,
     /// Calls a workspace function an exemption keeps from being checked.
@@ -65,12 +79,10 @@ impl std::fmt::Display for Reason {
             Reason::Calls {
                 callee,
                 by_reference: false,
-                ..
             } => write!(f, "calls {callee}"),
             Reason::Calls {
                 callee,
                 by_reference: true,
-                ..
             } => write!(f, "passes {callee}, which allocates"),
             Reason::Indirect => write!(f, "call with no known callee"),
             Reason::Unchecked { callee } => write!(f, "calls {callee}, which is not checked"),
@@ -94,21 +106,19 @@ pub fn check(input: &Input) -> Outcome {
             n.kind == Kind::Function
                 && n.subprogram
                     .as_ref()
-                    .is_some_and(|s| (input.local_file)(&s.file))
+                    .is_some_and(|s| input.is_local(&s.file))
         })
         .collect();
-    let allowed: Vec<bool> = p.nodes.iter().map(|n| (input.allowed)(&n.name)).collect();
-    let why = allocating(input, &local_node, &allowed);
+    let why = allocating(input, &local_node);
     let mut walk = Walk {
         input,
         local_node: &local_node,
-        allowed: &allowed,
         why: &why,
         outcome: Outcome::default(),
         findings: BTreeMap::new(),
         seen: vec![false; p.nodes.len()],
         queue: VecDeque::new(),
-        reached: HashSet::new(),
+        allowed_symbols: FxHashMap::default(),
     };
     for &r in input.roots {
         walk.push(r);
@@ -119,9 +129,6 @@ pub fn check(input: &Input) -> Outcome {
             walk.visit(n, site);
         }
     }
-    for line in walk.reached {
-        walk.outcome.exemptions.entry(line).or_default();
-    }
     walk.outcome.findings = walk.findings.into_values().collect();
     walk.outcome
 }
@@ -130,18 +137,26 @@ pub fn check(input: &Input) -> Outcome {
 struct Walk<'a> {
     input: &'a Input<'a>,
     local_node: &'a [bool],
-    allowed: &'a [bool],
     why: &'a [Option<Why>],
     outcome: Outcome,
-    findings: BTreeMap<(String, u32), Finding>,
+    findings: BTreeMap<Line, Finding>,
     seen: Vec<bool>,
     queue: VecDeque<NodeId>,
-    /// Exempt lines the walk reached, whether or not they let anything
-    /// through.
-    reached: HashSet<(String, u32)>,
+    allowed_symbols: FxHashMap<Arc<str>, bool>,
 }
 
 impl Walk<'_> {
+    /// Whether the allowlist allows a function by its symbol. Each symbol
+    /// is demangled once.
+    fn is_allowed(&mut self, symbol: &Arc<str>) -> bool {
+        if let Some(&known) = self.allowed_symbols.get(symbol) {
+            return known;
+        }
+        let allowed = (self.input.allowed)(&names::display(symbol));
+        self.allowed_symbols.insert(symbol.clone(), allowed);
+        allowed
+    }
+
     fn push(&mut self, n: NodeId) {
         if !self.seen[n] {
             self.seen[n] = true;
@@ -149,12 +164,14 @@ impl Walk<'_> {
         }
     }
 
+    /// Records each exempt line the code of a node has, so that one that
+    /// lets nothing through is still reported.
     fn note_exempt_lines(&mut self, node: &Node) {
-        for loc in &node.locations {
-            for f in loc.iter().filter(|f| (self.input.local_file)(&f.file)) {
-                let key = (f.file.to_string(), f.line);
-                if self.input.exempt.contains(&key) {
-                    self.reached.insert(key);
+        for &loc in &node.locations {
+            for f in self.input.program.frames(loc) {
+                let line = (f.file.clone(), f.line);
+                if self.input.exempt.contains(&line) {
+                    self.outcome.exemptions.entry(line).or_default();
                 }
             }
         }
@@ -167,18 +184,17 @@ impl Walk<'_> {
         if site.doomed {
             return;
         }
-        let target = site.target.map(|t| (t, &p.nodes[t]));
+        let target = site.target.node().map(|t| (t, &p.nodes[t]));
         if target.is_some_and(|(_, t)| t.noreturn) {
             return;
         }
-        if let Some((t, tn)) = target
-            && self.allowed[t]
+        if let Some((_, tn)) = target
+            && tn.class.allowed
         {
-            self.outcome.allowed_used.insert(tn.name.clone());
+            self.outcome.allowed_used.insert(names::display(&tn.symbol));
             return;
         }
-        let Some((frames, local)) =
-            local_frame(site, &p.nodes[n], self.local_node[n], self.input.local_file)
+        let Some((frames, local)) = local_frame(site, &p.nodes[n], self.local_node[n], self.input)
         else {
             if let Some((t, _)) = target {
                 self.push(t);
@@ -188,22 +204,25 @@ impl Walk<'_> {
         // An allowed function the compiler inlined into this line.
         if let Some(f) = frames[..local]
             .iter()
-            .find(|f| (self.input.allowed)(&f.function))
+            .find(|f| self.is_allowed(&f.function))
         {
-            self.outcome.allowed_used.insert(f.function.to_string());
+            self.outcome
+                .allowed_used
+                .insert(names::display(&f.function));
             return;
         }
-        let reason = self.reason(site, target, &frames[..local]);
+        let reason = self.reason(site, &frames[..local]);
         if let Some(line) = exempt_line(&frames, self.input) {
             let covered = self.outcome.exemptions.entry(line).or_default();
             match (reason, target) {
-                (Some(r), _) => insert(covered, r),
-                (None, Some((t, tn))) if self.local_node[t] => insert(
-                    covered,
-                    Reason::Unchecked {
-                        callee: tn.name.clone(),
-                    },
-                ),
+                (Some((r, _)), _) => {
+                    covered.insert(r);
+                }
+                (None, Some((t, tn))) if self.local_node[t] => {
+                    covered.insert(Reason::Unchecked {
+                        callee: names::display(&tn.symbol),
+                    });
+                }
                 _ => {}
             }
             return;
@@ -211,60 +230,58 @@ impl Walk<'_> {
         if let Some((t, _)) = target {
             self.push(t);
         }
-        if let Some(reason) = reason {
-            record(&mut self.findings, &frames[local], reason);
+        if let Some((reason, path)) = reason {
+            record(&mut self.findings, &frames[local], reason, path);
         }
     }
 
-    /// Why a site on a workspace line can allocate, if it can. `inlined`
-    /// are the library frames inlined into the line, innermost first.
-    fn reason(
-        &self,
-        site: &Site,
-        target: Option<(NodeId, &Node)>,
-        inlined: &[Frame],
-    ) -> Option<Reason> {
-        let Some((t, tn)) = target else {
-            return Some(Reason::Indirect);
+    /// Why a site on a workspace line can allocate, if it can, with the
+    /// call path behind it. `inlined` are the library frames inlined into
+    /// the line, innermost first.
+    fn reason(&self, site: &Site, inlined: &[Frame]) -> Option<(Reason, Vec<String>)> {
+        let p = self.input.program;
+        let Some(t) = site.target.node() else {
+            return Some((Reason::Indirect, Vec::new()));
         };
         if self.local_node[t] {
             return None;
         }
-        if names::is_allocator(&tn.name) && inlined.is_empty() {
-            return Some(Reason::Allocates);
+        if p.nodes[t].class.allocator && inlined.is_empty() {
+            return Some((Reason::Allocates, Vec::new()));
         }
         self.why[t]?;
         let mut path: Vec<String> = inlined
             .iter()
             .rev()
-            .map(|f| f.function.to_string())
+            .map(|f| names::display(&f.function))
             .collect();
-        path.extend(explain(self.input.program, self.why, t));
-        Some(Reason::Calls {
+        path.extend(explain(p, self.why, t));
+        let reason = Reason::Calls {
             callee: path.first().cloned().unwrap_or_default(),
-            by_reference: !site.call,
-            path,
-        })
+            by_reference: matches!(site.target, Target::Ref(_)),
+        };
+        Some((reason, path))
     }
 }
 
 /// The frames of a site and the index of the innermost one in the
 /// workspace, or None when the site is in code outside it.
-fn local_frame(
+fn local_frame<'s>(
     site: &Site,
     node: &Node,
     node_is_local: bool,
-    local_file: &dyn Fn(&str) -> bool,
-) -> Option<(Vec<Frame>, usize)> {
-    if let Some(i) = site.frames.iter().position(|f| local_file(&f.file)) {
-        return Some((site.frames.to_vec(), i));
+    input: &'s Input,
+) -> Option<(std::borrow::Cow<'s, [Frame]>, usize)> {
+    let own = input.program.frames(site.frames);
+    if let Some(i) = own.iter().position(|f| input.is_local(&f.file)) {
+        return Some((std::borrow::Cow::Borrowed(own), i));
     }
     if !node_is_local {
         return None;
     }
     // A workspace function's code without a source line: blame its header.
     let sp = node.subprogram.as_ref()?;
-    let mut frames = site.frames.to_vec();
+    let mut frames = own.to_vec();
     frames.push(Frame {
         file: sp.file.clone(),
         line: sp.line,
@@ -272,72 +289,75 @@ fn local_frame(
         function_line: sp.line,
     });
     let i = frames.len() - 1;
-    Some((frames, i))
+    Some((std::borrow::Cow::Owned(frames), i))
 }
 
-fn exempt_line(frames: &[Frame], input: &Input) -> Option<(String, u32)> {
+fn exempt_line(frames: &[Frame], input: &Input) -> Option<Line> {
     frames
         .iter()
-        .map(|f| (f.file.to_string(), f.line))
-        .find(|key| input.exempt.contains(key))
+        .map(|f| (f.file.clone(), f.line))
+        .find(|line| input.exempt.contains(line))
 }
 
-fn record(findings: &mut BTreeMap<(String, u32), Finding>, frame: &Frame, reason: Reason) {
+fn record(
+    findings: &mut BTreeMap<Line, Finding>,
+    frame: &Frame,
+    reason: Reason,
+    path: Vec<String>,
+) {
     let finding = findings
-        .entry((frame.file.to_string(), frame.line))
+        .entry((frame.file.clone(), frame.line))
         .or_insert_with(|| Finding {
-            file: frame.file.to_string(),
+            file: frame.file.clone(),
             line: frame.line,
-            function: frame.function.to_string(),
-            reasons: BTreeSet::new(),
+            function: frame.function.clone(),
+            reasons: BTreeMap::new(),
         });
-    insert(&mut finding.reasons, reason);
-}
-
-/// Adds a reason unless one that reads the same is there: two ways to the
-/// allocator through the same call are one reason.
-fn insert(reasons: &mut BTreeSet<Reason>, reason: Reason) {
-    let text = reason.to_string();
-    if !reasons.iter().any(|r| r.to_string() == text) {
-        reasons.insert(reason);
+    if frame.function < finding.function {
+        finding.function = frame.function.clone();
     }
+    finding.reasons.entry(reason).or_insert(path);
 }
 
 /// For each node outside the workspace, whether it can reach the
 /// allocator, and the next step on one way there. A workspace function
 /// does not count: its own lines are checked where it is reached.
-fn allocating(input: &Input, local_node: &[bool], allowed: &[bool]) -> Vec<Option<Why>> {
+fn allocating(input: &Input, local_node: &[bool]) -> Vec<Option<Why>> {
     let p = input.program;
     let mut why: Vec<Option<Why>> = vec![None; p.nodes.len()];
-    let mut callers: Vec<Vec<NodeId>> = vec![Vec::new(); p.nodes.len()];
     let mut queue = VecDeque::new();
+    let mut edges = Vec::new();
     for (n, node) in p.nodes.iter().enumerate() {
-        if allowed[n] || local_node[n] || node.noreturn {
+        if node.class.allowed || local_node[n] || node.noreturn {
             continue;
         }
-        if names::is_allocator(&node.name) {
+        if node.class.allocator {
             why[n] = Some(Why::Allocator);
             queue.push_back(n);
             continue;
         }
-        if node.kind == Kind::Missing
-            && names::is_rust(&node.symbol)
-            && !names::is_inert_shim(&node.name)
-        {
+        if node.kind == Kind::Missing && names::is_rust(&node.symbol) && !node.class.inert_shim {
             why[n] = Some(Why::Missing);
             queue.push_back(n);
             continue;
         }
         for site in &node.sites {
-            let Some(t) = site.target else { continue };
-            if site.doomed || site.frames.iter().any(|f| (input.local_file)(&f.file)) {
+            let Some(t) = site.target.node() else {
+                continue;
+            };
+            if site.doomed
+                || p.frames(site.frames)
+                    .iter()
+                    .any(|f| input.is_local(&f.file))
+            {
                 continue;
             }
-            callers[t].push(n);
+            edges.push((t, n));
         }
     }
+    let callers = Callers::new(p.nodes.len(), edges);
     while let Some(t) = queue.pop_front() {
-        for &n in &callers[t] {
+        for &n in callers.of(t) {
             if why[n].is_none() && !p.nodes[t].noreturn {
                 why[n] = Some(Why::Via(t));
                 queue.push_back(n);
@@ -347,25 +367,58 @@ fn allocating(input: &Input, local_node: &[bool], allowed: &[bool]) -> Vec<Optio
     why
 }
 
+/// Each node's callers, in one array: those of node `t` are
+/// `callers[starts[t]..starts[t + 1]]`.
+struct Callers {
+    starts: Vec<usize>,
+    callers: Vec<NodeId>,
+}
+
+impl Callers {
+    /// From `(callee, caller)` pairs, placed by a counting sort.
+    fn new(nodes: usize, edges: Vec<(NodeId, NodeId)>) -> Callers {
+        let mut starts = vec![0; nodes + 1];
+        for &(t, _) in &edges {
+            starts[t + 1] += 1;
+        }
+        for t in 0..nodes {
+            starts[t + 1] += starts[t];
+        }
+        debug_assert_eq!(starts[nodes], edges.len());
+        let mut next = starts.clone();
+        let mut callers = vec![0; edges.len()];
+        for (t, n) in edges {
+            callers[next[t]] = n;
+            next[t] += 1;
+        }
+        Callers { starts, callers }
+    }
+
+    fn of(&self, t: NodeId) -> &[NodeId] {
+        &self.callers[self.starts[t]..self.starts[t + 1]]
+    }
+}
+
 /// The way from `start` to the allocator, as function names, skipping
 /// data such as vtables.
 fn explain(p: &Program, why: &[Option<Why>], start: NodeId) -> Vec<String> {
     let mut path = Vec::new();
     let mut n = start;
-    for _ in 0..64 {
+    for _ in 0..PATH_STEPS_MAX {
         let node = &p.nodes[n];
         if node.kind != Kind::Data {
-            path.push(node.name.clone());
+            path.push(names::display(&node.symbol));
         }
         match why[n] {
             Some(Why::Via(next)) => n = next,
             Some(Why::Missing) => {
                 path.push("(no code found)".to_string());
-                break;
+                return path;
             }
-            _ => break,
+            Some(Why::Allocator) | None => return path,
         }
     }
+    path.push("…".to_string());
     path
 }
 
@@ -379,7 +432,7 @@ mod tests {
     /// with functions `root` (line 1), `helper` (line 10), and a closure
     /// (line 20), and a library file with `Vec::push` (line 100).
     const META: &str = r#"
-!1 = !DIFile(filename: "lib.rs", directory: "/ws")
+!1 = !DIFile(filename: "/ws/lib.rs", directory: "")
 !2 = !DIFile(filename: "/rust/alloc/vec.rs", directory: "")
 !10 = distinct !DISubprogram(name: "root", linkageName: "_ZN2ws4root17h0000000000000000E", file: !1, line: 1, unit: !9)
 !11 = distinct !DISubprogram(name: "helper", linkageName: "_ZN2ws6helper17h0000000000000000E", file: !1, line: 10, unit: !9)
@@ -424,43 +477,50 @@ start:
     }
 
     fn check_ir(body: &str, exempt: &[u32], allow: &[&str]) -> Checked {
-        let text = format!("{body}\n{LIBRARY}\n{DECLARATIONS}\n{META}");
-        let module = ir::parse(&text);
-        let program = program::link(vec![module], ObjectCode::default());
-        let roots = program.functions_at("/ws/lib.rs", 1);
-        assert!(!roots.is_empty(), "no root in the test IR");
-        let exempt: HashSet<(String, u32)> = exempt
-            .iter()
-            .map(|&l| ("/ws/lib.rs".to_string(), l))
-            .collect();
-        let local_file = |f: &str| f.starts_with("/ws/");
-        let allowed = |name: &str| allow.contains(&name);
-        let outcome = check(&Input {
-            program: &program,
-            roots: &roots,
-            local_file: &local_file,
-            exempt: &exempt,
-            allowed: &allowed,
-        });
-        let show = |rs: &BTreeSet<Reason>| {
-            rs.iter()
-                .map(|r| r.to_string())
-                .collect::<Vec<_>>()
-                .join("; ")
+        let outcome = check_ir_outcome(body, exempt, allow);
+        let show = |rs: &mut dyn Iterator<Item = &Reason>| {
+            rs.map(ToString::to_string).collect::<Vec<_>>().join("; ")
         };
         Checked {
             findings: outcome
                 .findings
                 .iter()
-                .map(|f| format!("{}: {}: {}", f.line, f.function, show(&f.reasons)))
+                .map(|f| {
+                    format!(
+                        "{}: {}: {}",
+                        f.line,
+                        names::display(&f.function),
+                        show(&mut f.reasons.keys())
+                    )
+                })
                 .collect(),
             exemptions: outcome
                 .exemptions
                 .iter()
-                .map(|((_, l), rs)| format!("{l}: {}", show(rs)))
+                .map(|((_, l), rs)| format!("{l}: {}", show(&mut rs.iter())))
                 .collect(),
             allowed: outcome.allowed_used.into_iter().collect(),
         }
+    }
+
+    fn check_ir_outcome(body: &str, exempt: &[u32], allow: &[&str]) -> Outcome {
+        let text = format!("{body}\n{LIBRARY}\n{DECLARATIONS}\n{META}");
+        let module = ir::parse(&text).unwrap();
+        let mut program = program::link(vec![module], ObjectCode::default());
+        let allowed = |name: &str| allow.contains(&name);
+        program.classify(&allowed);
+        let file: Arc<str> = Arc::from("/ws/lib.rs");
+        let roots = program.functions_at(&file, 1);
+        assert!(!roots.is_empty(), "no root in the test IR");
+        let exempt: FxHashSet<Line> = exempt.iter().map(|&l| (file.clone(), l)).collect();
+        let local_files: FxHashSet<Arc<str>> = [file].into_iter().collect();
+        check(&Input {
+            program: &program,
+            roots: &roots,
+            local_files: &local_files,
+            exempt: &exempt,
+            allowed: &allowed,
+        })
     }
 
     const ROOT_CALLS_INLINED_PUSH: &str = r#"
@@ -562,6 +622,35 @@ start:
                 "3: calls alloc::vec::push",
                 "4: "
             ]
+        );
+    }
+
+    #[test]
+    fn a_rust_function_without_code_counts_as_allocating_but_c_does_not() {
+        let outcome = check_ir_outcome(
+            r#"
+define void @_ZN2ws4root17h0000000000000000E(ptr %v) !dbg !10 {
+start:
+  call void @_ZN7missing4code17h0000000000000000E(), !dbg !20
+  call void @memcpy(ptr %v), !dbg !21
+  call void @__rust_dealloc(ptr %v), !dbg !22
+  ret void
+}
+"#,
+            &[],
+            &[],
+        );
+        let reported: Vec<(u32, Vec<String>)> = outcome
+            .findings
+            .iter()
+            .map(|f| (f.line, f.reasons.values().flatten().cloned().collect()))
+            .collect();
+        assert_eq!(
+            reported,
+            vec![(
+                2,
+                vec!["missing::code".to_string(), "(no code found)".to_string()]
+            )]
         );
     }
 

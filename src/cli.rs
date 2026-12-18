@@ -72,35 +72,36 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
     let (mut start, mut prune) = (false, false);
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
-        let s = arg.to_string_lossy().into_owned();
+        // Every option is UTF-8; only values, such as paths, may not be.
+        let Some(s) = arg.to_str() else {
+            return Err(format!("unknown option {}", arg.to_string_lossy()));
+        };
         let (flag, inline) = match s.split_once('=') {
-            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
-            _ => (s.clone(), None),
+            Some((f, v)) if f.starts_with("--") => (f, Some(OsString::from(v))),
+            _ => (s, None),
         };
-        let mut value = |name: &str| -> Result<String, String> {
-            match &inline {
-                Some(v) => Ok(v.clone()),
-                None => it
-                    .next()
-                    .map(|v| v.to_string_lossy().into_owned())
-                    .ok_or(format!("{name} needs a value")),
-            }
+        let mut value = || -> Result<OsString, String> {
+            inline
+                .clone()
+                .or_else(|| it.next())
+                .ok_or(format!("{flag} needs a value"))
         };
-        match flag.as_str() {
+        let utf8 = |v: OsString| v.into_string().map_err(|_| format!("{flag} needs UTF-8"));
+        match flag {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
-            "--manifest-path" => a.build.manifest_path = Some(value(&flag)?.into()),
-            "--profile" => a.build.profile = value(&flag)?,
+            "--manifest-path" => a.build.manifest_path = Some(value()?.into()),
+            "--profile" => a.build.profile = utf8(value()?)?,
             "--release" => a.build.profile = "release".into(),
-            "--target" => a.build.target = Some(value(&flag)?),
-            "--allow" => a.allow.push(value(&flag)?.into()),
+            "--target" => a.build.target = Some(utf8(value()?)?),
+            "--allow" => a.allow.push(value()?.into()),
             "--report" => a.report = true,
-            "--baseline" => baseline = Some(PathBuf::from(value(&flag)?)),
+            "--baseline" => baseline = Some(PathBuf::from(value()?)),
             "--start" => start = true,
             "--prune" => prune = true,
             "-p" | "--package" | "--features" | "-F" => {
-                let v = value(&flag)?;
-                a.build.cargo_args.extend([flag.into(), v.into()]);
+                let v = value()?;
+                a.build.cargo_args.extend([flag.into(), v]);
             }
             "--all-features"
             | "--no-default-features"
@@ -108,19 +109,51 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
             | "--locked"
             | "--offline"
             | "--frozen" => a.build.cargo_args.push(flag.into()),
-            "--" => a.build.cargo_args.extend(it.by_ref()),
+            "--" => {
+                for arg in it.by_ref() {
+                    if let Some(managed) = managed(&arg) {
+                        return Err(format!(
+                            "pass {managed} before `--`: cargo-noalloc sets it for the build"
+                        ));
+                    }
+                    a.build.cargo_args.push(arg);
+                }
+            }
             _ => return Err(format!("unknown option {s}")),
         }
     }
-    a.baseline = match (baseline, start, prune) {
-        (None, false, false) => Baseline::None,
-        (None, _, _) => return Err("--start and --prune need --baseline".into()),
-        (Some(_), true, true) => return Err("use one of --start and --prune".into()),
-        (Some(path), true, false) => Baseline::Start(path),
-        (Some(path), false, true) => Baseline::Prune(path),
-        (Some(path), false, false) => Baseline::Check(path),
-    };
+    a.baseline = baseline_mode(baseline, start, prune)?;
     Ok(Command::Check(a))
+}
+
+fn baseline_mode(baseline: Option<PathBuf>, start: bool, prune: bool) -> Result<Baseline, String> {
+    match (baseline, start, prune) {
+        (None, false, false) => Ok(Baseline::None),
+        (None, _, _) => Err("--start and --prune need --baseline".into()),
+        (Some(_), true, true) => Err("use one of --start and --prune".into()),
+        (Some(path), true, false) => Ok(Baseline::Start(path)),
+        (Some(path), false, true) => Ok(Baseline::Prune(path)),
+        (Some(path), false, false) => Ok(Baseline::Check(path)),
+    }
+}
+
+/// The cargo option an argument sets, when cargo-noalloc sets it itself
+/// and has to know its value.
+fn managed(arg: &OsString) -> Option<&'static str> {
+    const MANAGED: &[&str] = &[
+        "--target",
+        "--profile",
+        "--release",
+        "--manifest-path",
+        "--target-dir",
+        "--message-format",
+    ];
+    let arg = arg.to_str()?;
+    MANAGED
+        .iter()
+        .find(|m| arg == **m || arg.strip_prefix(**m).is_some_and(|r| r.starts_with('=')))
+        .copied()
+        .or_else(|| (arg == "-r").then_some("--release"))
 }
 
 #[cfg(test)]
@@ -174,6 +207,26 @@ mod tests {
     fn rejects_unknown_options_and_missing_values() {
         assert!(parse_strs(&["--frobnicate"]).is_err());
         assert!(parse_strs(&["--allow"]).is_err());
+    }
+
+    #[test]
+    fn keeps_the_options_it_manages_out_of_the_build_arguments() {
+        assert!(parse_strs(&["--", "--target", "x86_64-unknown-linux-gnu"]).is_err());
+        assert!(parse_strs(&["--", "--profile=dev"]).is_err());
+        assert!(parse_strs(&["--", "-r"]).is_err());
+        assert!(parse_strs(&["--", "--target-dirx"]).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_a_path_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let path = OsString::from_vec(b"base\xffline.txt".to_vec());
+        let a = match parse(vec!["--baseline".into(), path.clone()]) {
+            Ok(Command::Check(a)) => a,
+            other => panic!("want a check, got {other:?}"),
+        };
+        assert_eq!(a.baseline, Baseline::Check(PathBuf::from(path)));
     }
 
     #[test]

@@ -79,14 +79,14 @@ pub struct Diff<T> {
 
 /// Matches current findings against a baseline, each entry matching at
 /// most one finding, as a list can hold the same line twice.
-pub fn compare<T>(baseline: &[Entry], current: Vec<(Entry, T)>) -> Diff<T> {
+pub fn compare<'a, T>(baseline: &[Entry], current: &'a [(Entry, T)]) -> Diff<&'a T> {
     let mut remaining: HashMap<&Entry, usize> = HashMap::new();
     for e in baseline {
         *remaining.entry(e).or_default() += 1;
     }
     let mut new = Vec::new();
     for (entry, item) in current {
-        match remaining.get_mut(&entry) {
+        match remaining.get_mut(entry) {
             Some(n) if *n > 0 => *n -= 1,
             _ => new.push(item),
         }
@@ -142,8 +142,8 @@ mod tests {
             (entry("a();"), 3),
             (entry("new();"), 4),
         ];
-        let diff = compare(&baseline, current);
-        assert_eq!(diff.new, vec![3, 4]);
+        let diff = compare(&baseline, &current);
+        assert_eq!(diff.new, vec![&3, &4]);
         assert_eq!(diff.stale, vec![entry("gone();")]);
     }
 

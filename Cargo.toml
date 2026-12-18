@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "BSD-3-Clause"
+repository = "https://github.com/gmcabrita/cargo-noalloc"
 description = "Checks that the code reachable from marked functions cannot allocate on the heap"
 readme = "README.md"
 keywords = ["allocation", "heap", "cargo-subcommand", "static-analysis"]
@@ -14,6 +15,9 @@ include = ["/src", "/allow.txt", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 object = { version = "0.41.1", default-features = false, features = ["read_core", "archive", "macho", "elf", "coff", "std"] }
 rustc-demangle = "0.1.28"
 serde_json = "1.0.157"
+
+[dev-dependencies]
+object = { version = "0.41.1", default-features = false, features = ["write", "elf", "macho"] }
 
 [profile.release]
 codegen-units = 1

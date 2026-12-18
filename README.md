@@ -10,7 +10,7 @@ tree of each one, through your dependencies and the standard library,
 down to the allocator.
 
 ```
-cargo install --locked --path .
+cargo install --locked --git https://github.com/gmcabrita/cargo-noalloc
 ```
 
 It builds with Rust 1.88 or later and runs on stable Rust. CI runs its
@@ -178,9 +178,16 @@ that one build: your target, features, and the inlining LLVM chose for it.
 Cross-crate inlining with LTO can remove allocations the check still reports.
 
 It builds through its own `RUSTC_WRAPPER`, so a wrapper you set, such as
-`sccache`, is not used for this build. A tool that replays cached builds
-without running rustc leaves no IR behind, and the check then stops with an
-error.
+`sccache`, is not used for this build. A tool that restores a crate from a
+cache without running rustc leaves no IR for it, and the check then stops
+with an error that names the crate. The standard library is read for the
+target the build compiled for, including one set by `build.target` in
+`.cargo/config.toml`; a build for more than one target stops with an error.
+
+Every root must have compiled code: a function rustc never emitted, such as
+one behind a disabled `cfg`, a generic function nothing in the workspace
+calls, or an `#[inline]` function, stops the check with an error rather
+than pass unchecked. A workspace with no roots stops it too.
 
 ### Calls it cannot follow
 
@@ -195,6 +202,11 @@ a concrete type. In code outside your workspace such calls cannot be seen:
 This leaves a gap: a `dyn Trait` value made outside the call tree of a root,
 and called from library code, is not checked. One made inside it is, since
 making it passes its vtable.
+
+Code without Rust symbols, such as a C library, is taken to allocate only
+through `malloc` and its family. A Rust function whose code the check cannot
+find is taken to allocate, and the call path ends in `(no code found)`.
+Inline assembly is not followed, apart from the symbols it names.
 
 ### Error paths
 

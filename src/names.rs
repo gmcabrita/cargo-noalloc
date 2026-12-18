@@ -3,9 +3,18 @@
 /// The demangled path of a Rust symbol without its hash; other symbols as
 /// they are.
 pub fn display(symbol: &str) -> String {
+    let mut out = String::new();
+    display_into(&mut out, symbol);
+    out
+}
+
+/// Writes [`display`]'s name to `out`, after what it holds.
+pub fn display_into(out: &mut String, symbol: &str) {
+    use std::fmt::Write;
     match rustc_demangle::try_demangle(symbol) {
-        Ok(d) => format!("{d:#}"),
-        Err(_) => symbol.to_string(),
+        // Writing to a String cannot fail.
+        Ok(d) => write!(out, "{d:#}").unwrap_or_default(),
+        Err(_) => out.push_str(symbol),
     }
 }
 
@@ -91,11 +100,17 @@ pub fn is_divergent(display: &str) -> bool {
     if EXACT.contains(&display) || PREFIXES.iter().any(|p| display.starts_with(p)) {
         return true;
     }
+    // The naming patterns of the standard library's panic helpers. Code
+    // outside it that fits them may well return.
+    let in_std = ["core::", "alloc::", "std::"]
+        .iter()
+        .any(|p| display.starts_with(p));
     let last = display.rsplit("::").next().unwrap_or(display);
-    last.ends_with("_fail")
-        || last.ends_with("_failed")
-        || (last == "fail" && display.starts_with("std::sys::"))
-        || display.contains("::abort_internal")
+    in_std
+        && (last.ends_with("_fail")
+            || last.ends_with("_failed")
+            || (last == "fail" && display.starts_with("std::sys::"))
+            || display.contains("::abort_internal"))
 }
 
 #[cfg(test)]
@@ -137,6 +152,9 @@ mod tests {
         ));
         assert!(!is_divergent("core::fmt::write"));
         assert!(!is_divergent("my_crate::fail"));
+        assert!(!is_divergent("my_crate::parse_failed"));
+        assert!(!is_divergent("c_function_failed"));
+        assert!(is_divergent("<core::cell::BorrowError>::borrow_fail"));
         assert!(!is_divergent("std::panicking::set_hook"));
     }
 }

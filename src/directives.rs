@@ -6,87 +6,62 @@
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Directives {
-    pub roots: Vec<Root>,
+    /// The line of each root function's signature.
+    pub roots: Vec<u32>,
     pub exemptions: Vec<Exemption>,
     pub errors: Vec<(u32, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Root {
-    /// The line of the function's signature.
-    pub line: u32,
-    /// The function has type parameters of its own, or of an enclosing
-    /// `impl` or trait, so only its instances have code.
-    pub generic: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exemption {
     /// The line exempted.
     pub line: u32,
-    /// The line of the comment.
+    /// The line of the comment, which is the one to delete.
     pub comment: u32,
-    pub reason: String,
 }
 
 pub fn parse(source: &str) -> Directives {
     let lines: Vec<&str> = source.lines().collect();
+    let info = lex(&lines);
     let mut d = Directives::default();
-    for (i, line) in lines.iter().enumerate() {
-        let number = line_number(i);
-        let Some((code, directive)) = directive(line) else {
+    for (i, (line, li)) in lines.iter().zip(&info).enumerate() {
+        let Some(directive) = li.comment.and_then(|at| directive(&line[at..])) else {
             continue;
         };
-        let standalone = code.trim().is_empty();
-        let (word, rest) = directive
+        let number = line_number(i);
+        let (word, reason) = directive
             .split_once(char::is_whitespace)
             .unwrap_or((directive, ""));
-        match word {
-            "root" => {
-                if !standalone {
-                    d.errors.push((
-                        number,
-                        "noalloc:root must be on its own line before a function".into(),
-                    ));
-                    continue;
-                }
-                match item_line(&lines, i + 1) {
-                    Some(j) if is_fn(lines[j]) => d.roots.push(Root {
-                        line: line_number(j),
-                        generic: is_generic(&lines, j),
-                    }),
-                    _ => d
-                        .errors
-                        .push((number, "noalloc:root must come before a function".into())),
-                }
+        let next_item = || item_line(&lines, &info, i + 1);
+        match (word, li.has_code) {
+            ("root", true) => d.errors.push((
+                number,
+                "noalloc:root must be on its own line before a function".into(),
+            )),
+            ("root", false) => match next_item() {
+                Some(j) if is_fn(lines[j]) => d.roots.push(line_number(j)),
+                _ => d
+                    .errors
+                    .push((number, "noalloc:root must come before a function".into())),
+            },
+            ("exempt", _) if reason.trim().is_empty() => {
+                d.errors
+                    .push((number, "noalloc:exempt needs a reason".into()));
             }
-            "exempt" => {
-                let reason = rest.trim();
-                if reason.is_empty() {
-                    d.errors
-                        .push((number, "noalloc:exempt needs a reason".into()));
-                    continue;
-                }
-                let line = if standalone {
-                    match item_line(&lines, i + 1) {
-                        Some(j) => line_number(j),
-                        None => {
-                            d.errors.push((
-                                number,
-                                "noalloc:exempt on its own line must come before code".into(),
-                            ));
-                            continue;
-                        }
-                    }
-                } else {
-                    number
-                };
-                d.exemptions.push(Exemption {
-                    line,
+            ("exempt", true) => d.exemptions.push(Exemption {
+                line: number,
+                comment: number,
+            }),
+            ("exempt", false) => match next_item() {
+                Some(j) => d.exemptions.push(Exemption {
+                    line: line_number(j),
                     comment: number,
-                    reason: reason.to_string(),
-                });
-            }
+                }),
+                None => d.errors.push((
+                    number,
+                    "noalloc:exempt on its own line must come before code".into(),
+                )),
+            },
             _ => d
                 .errors
                 .push((number, format!("unknown directive noalloc:{word}"))),
@@ -100,48 +75,185 @@ fn line_number(index: usize) -> u32 {
     u32::try_from(index + 1).unwrap_or(u32::MAX)
 }
 
-/// Splits a line into its code and the text of a `// noalloc:` comment.
-fn directive(line: &str) -> Option<(&str, &str)> {
-    let comment = comment_start(line)?;
-    let text = line[comment + 2..].trim_start();
-    let rest = text.strip_prefix("noalloc:")?;
-    Some((&line[..comment], rest.trim_end()))
+/// The text of a `// noalloc:` comment, given the comment from its `//`.
+fn directive(comment: &str) -> Option<&str> {
+    let rest = comment[2..].trim_start().strip_prefix("noalloc:")?;
+    Some(rest.trim_end())
 }
 
-/// Where a `//` comment starts, outside string and char literals.
-fn comment_start(line: &str) -> Option<usize> {
-    let bytes = line.as_bytes();
-    let mut in_string = false;
+/// What the lexer found on a line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LineInfo {
+    /// Where a plain `//` comment starts: not a doc comment, and not
+    /// inside a string or block comment.
+    comment: Option<usize>,
+    /// The line holds code outside comments, including string contents.
+    has_code: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Code,
+    /// Inside block comments nested this deep.
+    Block(u32),
+    Str,
+    /// Inside a raw string closed by `"` and this many `#`.
+    RawStr(usize),
+}
+
+/// Reads the source as Rust tokens closely enough to tell comments from
+/// strings, char literals, and lifetimes, across lines.
+fn lex(lines: &[&str]) -> Vec<LineInfo> {
+    let mut state = State::Code;
+    lines
+        .iter()
+        .map(|line| {
+            let mut info = LineInfo::default();
+            state = lex_line(line.as_bytes(), state, &mut info);
+            info
+        })
+        .collect()
+}
+
+fn lex_line(b: &[u8], mut state: State, info: &mut LineInfo) -> State {
     let mut i = 0;
-    while i + 1 < bytes.len() {
-        match bytes[i] {
-            b'\\' if in_string => i += 1,
-            b'"' => in_string = !in_string,
-            b'/' if !in_string && bytes[i + 1] == b'/' => {
-                // `///` and `//!` are documentation, not directives.
-                return match bytes.get(i + 2) {
-                    Some(b'/') | Some(b'!') => None,
-                    _ => Some(i),
-                };
+    while i < b.len() {
+        match state {
+            State::Block(depth) => {
+                if b[i..].starts_with(b"*/") {
+                    state = if depth == 1 {
+                        State::Code
+                    } else {
+                        State::Block(depth - 1)
+                    };
+                    i += 2;
+                } else if b[i..].starts_with(b"/*") {
+                    state = State::Block(depth + 1);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            _ => {}
+            State::Str => {
+                info.has_code = true;
+                match b[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        state = State::Code;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            State::RawStr(hashes) => {
+                info.has_code = true;
+                if b[i] == b'"'
+                    && b[i + 1..]
+                        .iter()
+                        .take(hashes)
+                        .filter(|&&c| c == b'#')
+                        .count()
+                        == hashes
+                {
+                    state = State::Code;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Code => {
+                let (next, advance) = lex_code(b, i, info);
+                state = next;
+                if advance == 0 {
+                    return state;
+                }
+                i += advance;
+            }
         }
-        i += 1;
     }
-    None
+    state
+}
+
+/// Reads one token in code at `b[i]`: returns the state after it and how
+/// far it reaches, or 0 when a line comment takes the rest of the line.
+fn lex_code(b: &[u8], i: usize, info: &mut LineInfo) -> (State, usize) {
+    let c = b[i];
+    if c.is_ascii_whitespace() {
+        return (State::Code, 1);
+    }
+    if b[i..].starts_with(b"//") {
+        // `///` and `//!` are documentation, but `////` is not.
+        let doc = match b.get(i + 2) {
+            Some(b'!') => true,
+            Some(b'/') => b.get(i + 3) != Some(&b'/'),
+            _ => false,
+        };
+        if !doc {
+            info.comment = Some(i);
+        }
+        return (State::Code, 0);
+    }
+    if b[i..].starts_with(b"/*") {
+        return (State::Block(1), 2);
+    }
+    info.has_code = true;
+    if c == b'"' {
+        return (State::Str, 1);
+    }
+    if c == b'\'' {
+        return (State::Code, char_or_lifetime(b, i));
+    }
+    let starts_word = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+    if starts_word && let Some((hashes, len)) = raw_string_start(&b[i..]) {
+        return (State::RawStr(hashes), len);
+    }
+    (State::Code, 1)
+}
+
+/// How far a char literal at `b[i]` reaches, or 1 for a lifetime's `'`.
+fn char_or_lifetime(b: &[u8], i: usize) -> usize {
+    if b.get(i + 1) == Some(&b'\\') {
+        let close = b[i + 2..].iter().skip(1).position(|&c| c == b'\'');
+        return close.map_or(1, |p| p + 4);
+    }
+    let Some(rest) = b.get(i + 1..) else { return 1 };
+    let width = match rest.first() {
+        Some(&c) if c < 0x80 => 1,
+        Some(&c) if c >= 0xf0 => 4,
+        Some(&c) if c >= 0xe0 => 3,
+        Some(_) => 2,
+        None => return 1,
+    };
+    if rest.get(width) == Some(&b'\'') {
+        width + 2
+    } else {
+        1
+    }
+}
+
+/// For a raw string's opening `r#"`, `br#"`, or `cr#"`, its number of `#`
+/// and its length.
+fn raw_string_start(b: &[u8]) -> Option<(usize, usize)> {
+    let after_prefix = match b {
+        [b'r', ..] => 1,
+        [b'b' | b'c', b'r', ..] => 2,
+        _ => return None,
+    };
+    let hashes = b[after_prefix..].iter().take_while(|&&c| c == b'#').count();
+    (b.get(after_prefix + hashes) == Some(&b'"')).then_some((hashes, after_prefix + hashes + 1))
 }
 
 /// The next line from `from` holding code, past blank lines, comments,
 /// and attributes.
-fn item_line(lines: &[&str], from: usize) -> Option<usize> {
+fn item_line(lines: &[&str], info: &[LineInfo], from: usize) -> Option<usize> {
     let mut depth = 0i32;
-    for (j, line) in lines.iter().enumerate().skip(from) {
+    for (j, (line, li)) in lines.iter().zip(info).enumerate().skip(from) {
         let t = line.trim();
         if depth > 0 {
             depth += bracket_balance(t);
             continue;
         }
-        if t.is_empty() || t.starts_with("//") {
+        if !li.has_code {
             continue;
         }
         if t.starts_with("#[") {
@@ -163,40 +275,6 @@ fn bracket_balance(s: &str) -> i32 {
         .sum()
 }
 
-/// Whether the function whose signature starts on `lines[at]` is generic:
-/// it has a type parameter list, or sits in a generic `impl` or a trait.
-/// Lifetime parameters alone count too, which only costs a message.
-fn is_generic(lines: &[&str], at: usize) -> bool {
-    let sig = lines[at];
-    if let Some(i) = sig.find("fn ") {
-        let after = sig[i + 3..].trim_start();
-        let name_end = after
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .unwrap_or(after.len());
-        if after[name_end..].trim_start().starts_with('<') {
-            return true;
-        }
-    }
-    let indent = |l: &str| l.len() - l.trim_start().len();
-    let mut depth = indent(sig);
-    for line in lines[..at].iter().rev() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with("//") || t.starts_with('#') || indent(line) >= depth {
-            continue;
-        }
-        depth = indent(line);
-        let t = t.strip_prefix("pub ").unwrap_or(t);
-        let t = t.strip_prefix("unsafe ").unwrap_or(t);
-        if t.starts_with("impl<") || t.starts_with("trait ") || t.contains(" trait ") {
-            return true;
-        }
-        if t.starts_with("impl ") || depth == 0 {
-            return false;
-        }
-    }
-    false
-}
-
 fn is_fn(line: &str) -> bool {
     line.split(|c: char| !c.is_alphanumeric() && c != '_')
         .any(|w| w == "fn")
@@ -215,42 +293,13 @@ mod tests {
              #[cfg(any(\n\
                  unix,\n\
              ))]\n\
+             /* note */\n\
              pub fn add() {}\n\
              //noalloc:root\n\
              fn other() {}\n",
         );
-        assert_eq!(
-            d.roots.iter().map(|r| r.line).collect::<Vec<_>>(),
-            vec![7, 9]
-        );
+        assert_eq!(d.roots, vec![8, 10]);
         assert!(d.errors.is_empty());
-    }
-
-    #[test]
-    fn tells_generic_roots_apart() {
-        let d = parse(
-            "// noalloc:root\n\
-             pub fn plain(x: u8) {}\n\
-             // noalloc:root\n\
-             pub fn with_param<T: Copy>(x: T) {}\n\
-             impl<T> Wrapper<T> {\n    \
-                 // noalloc:root\n    \
-                 pub fn method(&self) {}\n\
-             }\n\
-             impl Plain {\n    \
-                 // noalloc:root\n    \
-                 pub fn method(&self) {}\n\
-             }\n\
-             pub trait Shape {\n    \
-                 // noalloc:root\n    \
-                 fn area(&self) -> u64 { 0 }\n\
-             }\n",
-        );
-        let generic: Vec<(u32, bool)> = d.roots.iter().map(|r| (r.line, r.generic)).collect();
-        assert_eq!(
-            generic,
-            vec![(2, false), (4, true), (7, true), (11, false), (15, true)]
-        );
     }
 
     #[test]
@@ -262,28 +311,58 @@ mod tests {
                  render();\n\
              }\n",
         );
-        let lines: Vec<(u32, u32, &str)> = d
-            .exemptions
-            .iter()
-            .map(|e| (e.line, e.comment, e.reason.as_str()))
-            .collect();
         assert_eq!(
-            lines,
-            vec![(2, 2, "startup: once"), (4, 3, "response: the page")]
+            d.exemptions,
+            vec![
+                Exemption {
+                    line: 2,
+                    comment: 2
+                },
+                Exemption {
+                    line: 4,
+                    comment: 3
+                }
+            ]
         );
     }
 
     #[test]
     fn rejects_misplaced_or_incomplete_directives() {
-        let d =
-            parse("// noalloc:root\nstruct S;\nfn f() {} // noalloc:exempt\n// noalloc:rooot\n");
+        let d = parse(
+            "// noalloc:root\nstruct S;\nfn f() {} // noalloc:exempt\n// noalloc:rooot\nfn g() {} // noalloc:root\n// noalloc:exempt at the end\n",
+        );
         let lines: Vec<u32> = d.errors.iter().map(|(l, _)| *l).collect();
-        assert_eq!(lines, vec![1, 3, 4]);
+        assert_eq!(lines, vec![1, 3, 4, 5, 6]);
     }
 
     #[test]
-    fn ignores_directives_in_strings_and_docs() {
-        let d = parse("let s = \"// noalloc:root\";\n/// noalloc:root\nfn f() {}\n");
+    fn ignores_directives_in_strings_comments_and_docs() {
+        let d = parse(
+            "let s = \"// noalloc:root\";\n\
+             /// noalloc:root\n\
+             //! noalloc:root\n\
+             /* // noalloc:root */\n\
+             let r = r#\"\n\
+             // noalloc:exempt inside a raw string\n\
+             \"#;\n\
+             let m = \"two\n\
+             // noalloc:exempt inside a string\n\
+             lines\";\n\
+             fn f() {}\n",
+        );
         assert_eq!(d, Directives::default());
+    }
+
+    #[test]
+    fn reads_directives_after_char_literals_and_lifetimes() {
+        let d = parse(
+            "fn f<'a>(c: char, s: &'a str) {\n\
+                 if c != '\"' { g(s); } // noalloc:exempt error: quotes\n\
+                 let q = '\\''; h(); // noalloc:exempt error: escaped\n\
+                 let e = 'é'; k(); // noalloc:exempt error: wide\n\
+             }\n",
+        );
+        let lines: Vec<u32> = d.exemptions.iter().map(|e| e.line).collect();
+        assert_eq!(lines, vec![2, 3, 4]);
     }
 }
