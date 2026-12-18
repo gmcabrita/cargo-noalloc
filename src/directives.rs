@@ -242,8 +242,8 @@ fn char_or_lifetime(b: &[u8], i: usize) -> usize {
     let Some(rest) = b.get(i + 1..) else { return 1 };
     let width = match rest.first() {
         Some(&c) if c < 0x80 => 1,
-        Some(&c) if c >= 0xf0 => 4,
-        Some(&c) if c >= 0xe0 => 3,
+        Some(&c) if 0xf0 <= c => 4,
+        Some(&c) if 0xe0 <= c => 3,
         Some(_) => 2,
         None => return 1,
     };
@@ -482,5 +482,27 @@ mod tests {
         );
         let lines: Vec<u32> = d.exemptions.iter().map(|e| e.line).collect();
         assert_eq!(lines, vec![2, 3, 4]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn parsing_any_source_never_panics(source in "\\PC{0,200}") {
+            let _parsed = parse(&source);
+        }
+
+        #[test]
+        fn a_directive_inside_a_string_is_never_read(
+            before in "[a-z ]{0,10}",
+            after in "[a-z ]{0,10}",
+            raw in proptest::bool::ANY,
+        ) {
+            let literal = if raw {
+                format!("r#\"{before}// noalloc:root{after}\"#")
+            } else {
+                format!("\"{before}// noalloc:root{after}\"")
+            };
+            let d = parse(&format!("let s = {literal};\nfn f() {{}}\n"));
+            proptest::prop_assert_eq!(d, Directives::default());
+        }
     }
 }

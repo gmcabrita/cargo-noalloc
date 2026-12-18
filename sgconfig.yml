@@ -1,0 +1,6 @@
+# ast-grep: structural lints clippy does not have. `mise run lint-ast`
+# runs them, and `ast-grep test` checks the rules against their tests.
+ruleDirs:
+  - .config/ast-grep/rules
+testConfigs:
+  - testDir: .config/ast-grep/rule-tests

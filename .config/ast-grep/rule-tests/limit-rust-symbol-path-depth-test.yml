@@ -1,0 +1,6 @@
+id: limit-rust-symbol-path-depth
+valid:
+  - "use std::io::ErrorKind::NotFound;"
+  - "fn f() { let k = ErrorKind::NotFound; }"
+invalid:
+  - "fn f() { let k = std::io::ErrorKind::NotFound; }"

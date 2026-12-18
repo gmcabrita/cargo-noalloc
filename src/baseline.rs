@@ -168,4 +168,45 @@ mod tests {
             "let x = vec![1];"
         );
     }
+
+    fn field() -> impl proptest::strategy::Strategy<Value = String> {
+        "[a-z:<>;_ ]{1,12}".prop_filter("no separator", |f| !f.contains(" | "))
+    }
+
+    fn any_entry() -> impl proptest::strategy::Strategy<Value = Entry> {
+        (field(), field(), field(), "[a-z|(){}; ]{0,20}").prop_map(
+            |(file, function, reasons, source)| Entry {
+                file,
+                function,
+                reasons,
+                source: normalize_source(&source),
+            },
+        )
+    }
+
+    use proptest::strategy::Strategy as _;
+
+    proptest::proptest! {
+        #[test]
+        fn any_baseline_round_trips(entries in proptest::collection::vec(any_entry(), 0..8)) {
+            let mut sorted = entries.clone();
+            sorted.sort();
+            proptest::prop_assert_eq!(parse(&render(&entries)).unwrap(), sorted);
+        }
+
+        #[test]
+        fn every_finding_and_entry_is_matched_once(
+            listed in proptest::collection::vec(0u8..4, 0..8),
+            found in proptest::collection::vec(0u8..4, 0..8),
+        ) {
+            let entry_for = |n: u8| entry(&n.to_string());
+            let baseline: Vec<Entry> = listed.iter().map(|&n| entry_for(n)).collect();
+            let current: Vec<(Entry, u8)> = found.iter().map(|&n| (entry_for(n), n)).collect();
+            let diff = compare(&baseline, &current);
+            let matched = current.len() - diff.new.len();
+            proptest::prop_assert_eq!(matched + diff.stale.len(), baseline.len());
+            let kept = without(&baseline, &diff.stale);
+            proptest::prop_assert_eq!(kept.len(), matched);
+        }
+    }
 }

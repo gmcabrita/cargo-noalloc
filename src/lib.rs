@@ -19,7 +19,9 @@ mod wrapper;
 
 use std::ffi::OsString;
 use std::fmt::Display;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -227,7 +229,7 @@ fn read_std(target: Option<&str>) -> Result<objects::ObjectCode, String> {
     let mut data = Vec::new();
     for rlib in build::std_rlibs(target)? {
         data.clear();
-        std::fs::File::open(&rlib)
+        File::open(&rlib)
             .and_then(|mut f| f.read_to_end(&mut data))
             .map_err(|e| format!("{}: {e}", rlib.display()))?;
         compiled
@@ -250,7 +252,7 @@ fn parse_ir(files: &[PathBuf]) -> Result<Vec<ir::Module>, String> {
     order.sort_unstable_by(|a, b| b.cmp(a));
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZero::get)
+        .map_or(4, NonZero::get)
         .min(files.len());
     let mut parsed: Vec<(usize, ir::Module)> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
@@ -287,7 +289,7 @@ fn parse_ir(files: &[PathBuf]) -> Result<Vec<ir::Module>, String> {
 fn parse_file(file: &Path, text: &mut String) -> Result<ir::Module, String> {
     use std::io::Read;
     text.clear();
-    std::fs::File::open(file)
+    File::open(file)
         .and_then(|mut f| f.read_to_string(text))
         .map_err(|e| format!("{}: {e}", file.display()))?;
     // An empty or truncated file would parse as a module without code.
@@ -306,8 +308,16 @@ fn local_files(program: &Program, locality: &Locality) -> FxHashSet<Arc<str>> {
             seen.insert(&sp.file);
         }
     }
+    // A module shares one string per file among its frames, so most
+    // frames repeat a string already seen, which takes no hashing to tell.
+    let mut module_files: FxHashSet<*const u8> = FxHashSet::default();
     for frames in &program.frames {
-        seen.extend(frames.iter().map(|f| &f.file));
+        module_files.clear();
+        for f in frames {
+            if module_files.insert(f.file.as_ptr()) {
+                seen.insert(&f.file);
+            }
+        }
     }
     seen.into_iter()
         .filter(|f| locality.is_local(f))
@@ -391,7 +401,7 @@ fn source_files(
 
 /// Writes a new file, failing if one appeared since the check began.
 fn create_file(path: &Path, text: &str) -> Result<(), String> {
-    std::fs::OpenOptions::new()
+    OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
@@ -407,11 +417,13 @@ fn write_file(path: &Path, text: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    use std::io::ErrorKind;
+
     struct Broken;
 
     impl Write for Broken {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::ErrorKind::BrokenPipe.into())
+            Err(ErrorKind::BrokenPipe.into())
         }
 
         fn flush(&mut self) -> std::io::Result<()> {

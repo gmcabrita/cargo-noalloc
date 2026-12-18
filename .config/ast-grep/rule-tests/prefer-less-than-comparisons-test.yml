@@ -1,0 +1,7 @@
+id: prefer-less-than-comparisons
+valid:
+  - "fn f(a: u8, b: u8) -> bool { a < b }"
+  - "fn f(a: u8) -> bool { 0 < a }"
+invalid:
+  - "fn f(a: u8, b: u8) -> bool { a > b }"
+  - "fn f(a: u8) -> bool { a >= 1 }"

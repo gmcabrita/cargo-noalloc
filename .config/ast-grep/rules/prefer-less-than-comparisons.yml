@@ -1,0 +1,19 @@
+# From the tau project's ast-grep rules (radicle.dpc.pw, rad:z3ToHcxKefTYxZEoCoDXmddUkK3a4).
+id: prefer-less-than-comparisons
+language: Rust
+severity: error
+message: Put the lesser value on the left and use < or <= when comparing simple values.
+rule:
+  any:
+    - pattern: $LEFT > $RIGHT
+    - pattern: $LEFT >= $RIGHT
+constraints:
+  LEFT:
+    any:
+      - kind: identifier
+      - kind: integer_literal
+  RIGHT:
+    any:
+      - kind: identifier
+      - kind: integer_literal
+

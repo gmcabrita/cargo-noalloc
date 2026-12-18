@@ -1,0 +1,6 @@
+id: push-str-format
+valid:
+  - "fn f(s: &mut String) { s.push_str(&format!(\"{}\", 1)); }"
+  - "fn f(s: &mut String) { for i in 0..3 { write!(s, \"{i}\").unwrap_or_default(); } }"
+invalid:
+  - "fn f(s: &mut String) { for i in 0..3 { s.push_str(&format!(\"{i}\")); } }"

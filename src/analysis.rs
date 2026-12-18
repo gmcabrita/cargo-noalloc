@@ -7,13 +7,14 @@
 //! reported when anything it can reach calls the allocator. Anything that
 //! only runs on the way to a panic or abort is skipped.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use crate::hash::{FxHashMap, FxHashSet};
 use crate::ir::Frame;
 use crate::names;
-use crate::program::{Kind, Node, NodeId, Program, Site, Target};
+use crate::program::{Frames, Kind, Node, NodeId, Program, Site, Target};
 
 /// Steps of a call path to print before cutting it short.
 const PATH_STEPS_MAX: usize = 64;
@@ -258,7 +259,7 @@ impl Walk<'_> {
             Some(i) => (frames.to_vec(), i),
             None => {
                 let outer = Site {
-                    frames: crate::program::Frames::default(),
+                    frames: Frames::default(),
                     ..site.clone()
                 };
                 match local_frame(&outer, &p.nodes[n], self.local_node[n], self.input) {
@@ -319,10 +320,10 @@ fn local_frame<'s>(
     node: &Node,
     node_is_local: bool,
     input: &'s Input,
-) -> Option<(std::borrow::Cow<'s, [Frame]>, usize)> {
+) -> Option<(Cow<'s, [Frame]>, usize)> {
     let own = input.program.frames(site.frames);
     if let Some(i) = own.iter().position(|f| input.is_local(&f.file)) {
-        return Some((std::borrow::Cow::Borrowed(own), i));
+        return Some((Cow::Borrowed(own), i));
     }
     if !node_is_local {
         return None;
@@ -337,7 +338,7 @@ fn local_frame<'s>(
         function_line: sp.line,
     });
     let i = frames.len() - 1;
-    Some((std::borrow::Cow::Owned(frames), i))
+    Some((Cow::Owned(frames), i))
 }
 
 fn exempt_line(frames: &[Frame], input: &Input) -> Option<Line> {
@@ -714,6 +715,7 @@ start:
 
     #[test]
     fn cuts_a_long_call_path_short() {
+        use std::fmt::Write as _;
         let steps = PATH_STEPS_MAX + 5;
         let mut body = String::from(
             "define void @_ZN2ws4root17h0000000000000000E() !dbg !10 {\nstart:\n  call void @step0(), !dbg !20\n  ret void\n}\n",
@@ -724,9 +726,11 @@ start:
             } else {
                 format!("step{}", i + 1)
             };
-            body.push_str(&format!(
+            write!(
+                body,
                 "define void @step{i}() {{\nstart:\n  call void @{next}()\n  ret void\n}}\n"
-            ));
+            )
+            .unwrap_or_default();
         }
         let outcome = check_ir_outcome(&body, &[], &[]);
         let path = outcome.findings[0].reasons.values().next().unwrap();
@@ -813,5 +817,21 @@ start:
             c.findings,
             vec!["21: ws::root::{{closure}}: calls alloc::raw_vec::grow_one"]
         );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn callers_group_every_edge_by_callee(
+            edges in proptest::collection::vec((0usize..6, 0usize..6), 0..20),
+        ) {
+            let callers = Callers::new(6, edges.clone());
+            for t in 0..6 {
+                let mut ours = callers.of(t).to_vec();
+                ours.sort_unstable();
+                let mut naive: Vec<usize> = edges.iter().filter(|e| e.0 == t).map(|e| e.1).collect();
+                naive.sort_unstable();
+                proptest::prop_assert_eq!(ours, naive);
+            }
+        }
     }
 }

@@ -9,7 +9,8 @@
 //! through the wrapper, and the check stops.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -108,7 +109,7 @@ pub fn wrap(args: Vec<OsString>) -> i32 {
 fn forget_last(stem: &Path) -> Result<(), String> {
     for old in ir_files_for(stem).into_iter().chain([record_file(stem)]) {
         if let Err(e) = std::fs::remove_file(&old)
-            && e.kind() != std::io::ErrorKind::NotFound
+            && e.kind() != ErrorKind::NotFound
         {
             return Err(format!("removing {}: {e}", old.display()));
         }
@@ -129,7 +130,7 @@ fn record(compile: &Compile) -> Result<(), String> {
         ir,
     };
     let path = record_file(&compile.stem);
-    std::fs::OpenOptions::new()
+    OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
@@ -220,7 +221,7 @@ mod tests {
             .join(format!("cargo-noalloc-{}", std::process::id()))
             .join(name);
         if let Err(e) = std::fs::remove_dir_all(&dir) {
-            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+            assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
         }
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -312,6 +313,7 @@ mod tests {
     /// arguments, writes `ir` into the out dir, and exits with `code`.
     #[cfg(unix)]
     fn wrap_fake_rustc(dir: &Path, args: &[&str], ir: &str, code: i32) -> (i32, String) {
+        use std::fs::Permissions;
         use std::os::unix::fs::PermissionsExt;
         let rustc = dir.join("rustc");
         let log = dir.join("args");
@@ -324,7 +326,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&rustc, Permissions::from_mode(0o755)).unwrap();
         let mut all = vec![rustc.into_os_string()];
         all.extend(args.iter().map(OsString::from));
         let status = wrap(all);

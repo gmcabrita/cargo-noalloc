@@ -1,0 +1,26 @@
+# From the tau project's ast-grep rules (radicle.dpc.pw, rad:z3ToHcxKefTYxZEoCoDXmddUkK3a4).
+id: silent-ok-discard
+language: rust
+severity: error
+rule:
+  all:
+    - pattern: $EXPR.ok()
+    - inside:
+        kind: expression_statement
+        stopBy: neighbor
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: function_item
+              follows:
+                kind: attribute_item
+                regex: '(test|cfg\([^)]*test)'
+                stopBy: neighbor
+            - kind: mod_item
+              follows:
+                kind: attribute_item
+                regex: 'cfg\([^)]*test'
+                stopBy: neighbor
+message: Bare `.ok();` hides an error discard; handle or observe it, or use a documented `let _ = ...` policy.
+

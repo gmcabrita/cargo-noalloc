@@ -255,4 +255,11 @@ mod tests {
         assert_eq!(parse_strs(&["--report", "-V"]), Ok(Command::Version));
         assert_eq!(parse_strs(&["--report", "--help"]), Ok(Command::Help));
     }
+
+    proptest::proptest! {
+        #[test]
+        fn parsing_any_arguments_never_panics(args in proptest::collection::vec("\\PC{0,12}", 0..8)) {
+            let _parsed = parse(args.into_iter().map(OsString::from).collect());
+        }
+    }
 }

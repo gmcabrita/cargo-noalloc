@@ -328,32 +328,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The standard library's rlibs for a target.
+/// The standard library's rlibs for a target, or the host.
 pub fn std_rlibs(target: Option<&str>) -> Result<Vec<PathBuf>, String> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let run = |args: &[&str]| -> Result<String, String> {
-        let out = Command::new(&rustc)
-            .args(args)
-            .output()
-            .map_err(|e| format!("running rustc: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("rustc {} failed", args.join(" ")));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    let sysroot = run(&["--print", "sysroot"])?;
-    let target = match target {
-        Some(t) => t.to_string(),
-        None => run(&["-vV"])?
-            .lines()
-            .find_map(|l| l.strip_prefix("host: "))
-            .ok_or("rustc -vV printed no host")?
-            .to_string(),
-    };
-    let dir = Path::new(&sysroot)
-        .join("lib/rustlib")
-        .join(&target)
-        .join("lib");
+    let mut cmd = Command::new(&rustc);
+    cmd.args(["--print", "target-libdir"]);
+    if let Some(t) = target {
+        cmd.args(["--target", t]);
+    }
+    let out = cmd.output().map_err(|e| format!("running rustc: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "rustc --print target-libdir failed for {}: {}",
+            target.unwrap_or("the host"),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut rlibs: Vec<PathBuf> = entries
         .filter_map(Result::ok)

@@ -772,4 +772,28 @@ attributes #9 = { cold noreturn nounwind }
     fn rejects_a_function_without_an_end() {
         assert!(parse("define void @f() {\nstart:\n  ret void\n").is_err());
     }
+
+    /// Lines that look like IR, so that generated text reaches the parser's
+    /// branches rather than stopping at its first check.
+    fn ir_line() -> impl proptest::strategy::Strategy<Value = String> {
+        proptest::prop_oneof![
+            proptest::strategy::Just("define void @f() !dbg !1 {".to_string()),
+            proptest::strategy::Just("start:".to_string()),
+            proptest::strategy::Just("}".to_string()),
+            "  (call|invoke|br|ret|unreachable|resume|cleanupret|switch) [a-z@%!#0-9 ,.]{0,30}",
+            "          to label %[a-z]{1,3} unwind label %[a-z]{1,3}",
+            "@[a-z]{1,3} = (private|external|internal)? ?constant ptr @[a-z]{1,3}",
+            "declare void @[a-z]{1,3}\\(\\) #[0-9]",
+            "attributes #[0-9] = \\{ noreturn \\}",
+            "![0-9]{1,3} = (distinct )?!DI(Location|Subprogram|File|LexicalBlock)\\([a-zA-Z0-9:!\" ,]{0,60}\\)",
+            "\\PC{0,40}",
+        ]
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn parsing_any_text_never_panics(lines in proptest::collection::vec(ir_line(), 0..40)) {
+            let _parsed = parse(&lines.join("\n"));
+        }
+    }
 }

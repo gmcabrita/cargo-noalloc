@@ -3,9 +3,10 @@
 //! precompiled standard library, with each reference resolved to the node
 //! that defines it.
 
+use std::num::NonZero;
 use std::sync::Arc;
 
-use crate::cfg::Cfg;
+use crate::cfg::{Cfg, Gate};
 use crate::directives::Root;
 use crate::hash::{FxHashMap, FxHashSet};
 use crate::ir::{self, Frame, Subprogram, Sym};
@@ -352,10 +353,10 @@ impl Program {
         let mut found = self.functions_at(file, |f| f == line);
         let own = |f: &Frame| f.function_line == line && &*f.file == file;
         let copies = self.add_inlined_copies(&own, &found);
-        if body > line {
+        if line < body {
             let split = self.split_off(file, root);
             found.extend(
-                self.functions_at(file, |f| f > line && f <= body)
+                self.functions_at(file, |f| line < f && f <= body)
                     .into_iter()
                     .filter(|&n| split.contains(&self.nodes[n].symbol)),
             );
@@ -483,7 +484,7 @@ impl Program {
     /// IR never return. Demangling tens of thousands of names takes long
     /// enough to spread over every core, each with one buffer.
     pub fn classify(&mut self, allowed: &(dyn Fn(&str) -> bool + Sync)) {
-        let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        let threads = std::thread::available_parallelism().map_or(4, NonZero::get);
         let chunk = self.nodes.len().div_ceil(threads).max(1);
         std::thread::scope(|s| {
             for nodes in self.nodes.chunks_mut(chunk) {
@@ -543,7 +544,7 @@ impl Program {
         let mut gated_by: Vec<(NodeId, NodeId)> = Vec::new();
         for (f, node) in self.nodes.iter().enumerate() {
             for b in node.cfg.iter().flat_map(|c| &c.blocks) {
-                if let crate::cfg::Gate::Callee(t) = b.gate {
+                if let Gate::Callee(t) = b.gate {
                     gated_by.push((t, f));
                 }
             }

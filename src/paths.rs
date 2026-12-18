@@ -32,8 +32,8 @@ impl Locality {
     pub fn is_local(&self, file: &str) -> bool {
         let file = Path::new(file);
         file.is_absolute()
-            && file.exists()
             && file.parent().is_some_and(|dir| self.is_local_dir(dir))
+            && file.exists()
     }
 
     /// Whether files in a directory belong to the workspace. Many files
@@ -43,7 +43,10 @@ impl Locality {
             return known;
         }
         let canonical = canonical(dir);
-        let local = !canonical.starts_with(&self.target_dir)
+        // Most files the build mentions are outside every member, which
+        // takes no search for the nearest manifest to tell.
+        let local = self.members.iter().any(|m| canonical.starts_with(m))
+            && !canonical.starts_with(&self.target_dir)
             && canonical
                 .ancestors()
                 .find(|d| d.join("Cargo.toml").exists())

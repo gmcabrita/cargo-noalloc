@@ -65,7 +65,7 @@ impl<'a> Metadata<'a> {
     pub fn add(&mut self, line: &'a str, ids_max: usize) -> Result<(), String> {
         if let Some((id, node)) = node(line) {
             let at = id as usize;
-            if at > ids_max {
+            if ids_max < at {
                 return Err(format!("metadata id !{id} is out of range"));
             }
             if at >= self.nodes.len() {
@@ -278,7 +278,7 @@ fn field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
     let bytes = body.as_bytes();
     let mut from = 0;
     while let Some(pos) = find(&body[from..], key).map(|p| p + from) {
-        let starts_field = pos > 0 && matches!(bytes[pos - 1], b'(' | b' ');
+        let starts_field = 0 < pos && matches!(bytes[pos - 1], b'(' | b' ');
         let rest = &body[pos + key.len()..];
         if starts_field && let Some(value) = rest.strip_prefix(": ") {
             if let Some(quoted) = value.strip_prefix('"') {

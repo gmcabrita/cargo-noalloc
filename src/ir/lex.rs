@@ -197,7 +197,7 @@ pub fn global_refs<'a>(text: &'a str, skip: Option<usize>, mut found: impl FnMut
             // Metadata such as `!dbg !12` and `!{...}` carries no symbols
             // the code uses; stop at the first attachment.
             b'!' if bytes[i..].starts_with(b"!dbg")
-                || (i > 0
+                || (0 < i
                     && bytes[i - 1] == b' '
                     && bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic)) =>
             {
@@ -265,5 +265,25 @@ mod tests {
             after_params("define void @f(ptr (i8)) #4 !dbg !1 {"),
             " #4 !dbg !1 {"
         );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn find_agrees_with_std(hay in "[a-c!# \n]{0,40}", needle in "[a-c!#]{1,4}") {
+            proptest::prop_assert_eq!(find(&hay, &needle), hay.find(&needle));
+            let ours: Vec<usize> = find_all(&hay, &needle).collect();
+            let std: Vec<usize> = hay.match_indices(needle.as_str()).map(|(i, _)| i).collect();
+            proptest::prop_assert_eq!(ours, std);
+        }
+
+        #[test]
+        fn scanning_any_line_never_panics(line in "\\PC{0,80}") {
+            let _callee = find_callee(&line);
+            global_refs(&line, None, |_| {});
+            let _tail = after_params(&line);
+            let _groups: Vec<u32> = attribute_groups(&line).collect();
+            let _labels: Vec<&str> = labels(&line).collect();
+            let _parts = (opcode(&line), strip_assignment(&line), block_label(&line));
+        }
     }
 }

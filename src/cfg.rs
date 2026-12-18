@@ -210,4 +210,62 @@ mod tests {
         // doomed unless every way out is.
         assert_eq!(cfg.doomed(|_| true), vec![false, false, true]);
     }
+
+    /// A control flow graph of up to eight blocks, each with up to three
+    /// successors and a gate on one of four callees.
+    fn any_cfg() -> impl proptest::strategy::Strategy<Value = Cfg<u8>> {
+        use proptest::prelude::*;
+        let block = (
+            0u8..5,
+            proptest::collection::vec(0u32..9, 0..3),
+            0u8..6,
+            any::<bool>(),
+        );
+        proptest::collection::vec(block, 1..8).prop_map(|blocks| {
+            let n = u32::try_from(blocks.len()).unwrap();
+            let mut successors = Vec::new();
+            let blocks = blocks
+                .into_iter()
+                .map(|(ends, succ, gate, bare)| {
+                    let start = u32::try_from(successors.len()).unwrap();
+                    successors.extend(succ.iter().map(|&s| if s < n { s } else { UNKNOWN }));
+                    Block {
+                        ends: [
+                            Ending::Open,
+                            Ending::Unreachable,
+                            Ending::Unwind,
+                            Ending::Branch,
+                            Ending::Return,
+                        ][usize::from(ends)],
+                        successors_start: start,
+                        successors_len: u32::try_from(succ.len()).unwrap(),
+                        gate: match gate {
+                            0 => Gate::None,
+                            5 => Gate::Unknown,
+                            g => Gate::Callee(g - 1),
+                        },
+                        bare,
+                    }
+                })
+                .collect();
+            Cfg { blocks, successors }
+        })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn more_divergent_callees_never_doom_fewer_blocks(
+            cfg in any_cfg(),
+            fewer in 0u8..16,
+            more in 0u8..16,
+        ) {
+            // `fewer`'s callees are a subset of `more | fewer`'s.
+            let few = |c: u8| fewer & (1 << c) != 0;
+            let many = |c: u8| (fewer | more) & (1 << c) != 0;
+            let (a, b) = (cfg.doomed(few), cfg.doomed(many));
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                proptest::prop_assert!(!x || *y, "block {i}");
+            }
+        }
+    }
 }

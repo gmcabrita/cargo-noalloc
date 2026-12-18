@@ -1,0 +1,5 @@
+id: silent-ok-discard
+valid:
+  - "fn f() { let v = g().ok(); }"
+invalid:
+  - "fn f() { g().ok(); }"

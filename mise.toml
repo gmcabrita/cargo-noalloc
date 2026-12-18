@@ -20,13 +20,17 @@ run = '''cargo "+$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" check 
 description = "Build the crate as it would be published"
 run = "cargo package --locked"
 
+[tasks.lint-ast]
+description = "Check the code and the rules with ast-grep"
+run = ["ast-grep test --skip-snapshot-tests", "ast-grep scan --error"]
+
 [tasks.lint-actions]
 description = "Lint the GitHub Actions workflows"
 run = "jactionlint"
 
 [tasks.ci]
 description = "Run every check CI runs"
-depends = ["fmt", "clippy", "test", "msrv", "package"]
+depends = ["fmt", "clippy", "lint-ast", "test", "msrv", "package"]
 
 [tasks.install]
 description = "Install cargo-noalloc from this checkout"
