@@ -350,8 +350,12 @@ pub fn default_rustc() -> PathBuf {
     PathBuf::from("rustc")
 }
 
-/// The standard library's rlibs for a target, or the host, of `rustc`.
-pub fn std_rlibs(target: Option<&str>, rustc: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+/// The standard library's rlibs for a target, or the host, of `rustc`,
+/// with the directory they are in.
+pub fn std_rlibs(
+    target: Option<&str>,
+    rustc: Option<&Path>,
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let rustc = rustc.map_or_else(default_rustc, Path::to_path_buf);
     let mut cmd = Command::new(&rustc);
     cmd.args(["--print", "target-libdir"]);
@@ -374,7 +378,7 @@ pub fn std_rlibs(target: Option<&str>, rustc: Option<&Path>) -> Result<Vec<PathB
         .filter(|p| p.extension().is_some_and(|e| e == "rlib"))
         .collect();
     rlibs.sort();
-    Ok(rlibs)
+    Ok((dir, rlibs))
 }
 
 #[cfg(test)]

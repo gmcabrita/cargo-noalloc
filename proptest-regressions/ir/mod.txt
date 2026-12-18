@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2c572bb9508eda147c8e67099514a9d4b53105964ca1849d4e5fe83407ca3a10 # shrinks to lines = ["define void @f() !dbg !1 {", "define void @f() !dbg !1 {", "define void @f() !dbg !1 {", "define void @f() !dbg !1 {", "define void @f() !dbg !1 {", "define void @f() !dbg !1 {", "  call ", "  call ", "  call ", "  call ", "  call ", "  call ", "define void @f() !dbg !1 {", "define void @f() !dbg !1 {", "define void @f() !dbg !1 {", "define void @f() !dbg !1 {", "define void @f() !dbg !1 {", "define void @f() !dbg !1 {", "}"], parts = 2
+cc 72f14057d046dc0a747da706322c4fd63e770d54dccb3abcb00a82d4cf1072b4 # shrinks to lines = ["define void @f() !dbg !1 {", " 0", "define void @f() !dbg !1 {", "          to label %a unwind label %a", "@aaa =  constant ptr @aaa", "          to label %aa unwind label %aaa", "start:", "define void @f() !dbg !1 {", "start:", "0aa꥟Ⴧ𞹉Aો𐠈®®྾𑌅a0Ύ🢐¡a\u{1a7f}a\u{11370}", "          to label %a unwind label %aa", "define void @f() !dbg !1 {", "  call 00a0#@.a #0.a0,.aa@a", "@a = constant ptr @a", "define void @f() !dbg !1 {", "declare void @a() #0", "attributes #0 = { noreturn }", "attributes #0 = { noreturn }", "attributes #0 = { noreturn }", "!0 = !DILexicalBlock(a AAAa0,  A)", "!0 = !DIFile(A,AAAAaaAA0,, 0 a aAa aa   ,0AaA0 0a00A)", "define void @f() !dbg !1 {", "          to label %a unwind label %a"], parts = 3

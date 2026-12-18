@@ -103,6 +103,7 @@ fn check(args: &Args, out: &mut dyn Write, err: &mut dyn Write) -> Result<bool, 
     let mut program = compile(&args.build, &ws, &allow)?;
     let locality = Locality::new(&ws);
     let local_files = local_files(&program, &locality);
+    program.index_inlined(&local_files);
     let marked = read_directives(&mut program, &locality, &local_files)?;
     let allowed = |name: &str| allow.allows(name);
     let outcome = analysis::check(&Input {
@@ -197,9 +198,7 @@ fn compile(
         // starts on the target asked for, which is almost always the one
         // built, while cargo runs.
         let asked = options.target.as_deref();
-        let expected_rustc = build::default_rustc();
-        let early = expected_rustc.clone();
-        let early_std = s.spawn(move || read_std(asked, Some(&early)));
+        let early_std = s.spawn(move || read_std(asked, None));
         let built = build::build(options, ws)?;
         if built.ir_files.is_empty() {
             return Err("the build wrote no LLVM IR".into());
@@ -208,16 +207,20 @@ fn compile(
         let early_std = early_std
             .join()
             .map_err(|_| "a thread reading the standard library panicked".to_string())?;
+        let (early_std, early_dir) = early_std?;
         // The build may have run another rustc, as a `build.rustc` setting
-        // can make it, whose standard library is its own.
-        let same_rustc = built
-            .rustc
-            .as_deref()
-            .is_none_or(|r| paths::canonical(r) == paths::canonical(&expected_rustc));
-        let compiled = if built.target.as_deref() == asked && same_rustc {
-            early_std?
+        // can make it, whose standard library is its own: a rustc's sits
+        // under its sysroot, the directory above its `bin`.
+        let same_std = built.rustc.as_deref().is_none_or(|r| {
+            paths::canonical(r)
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|sysroot| paths::canonical(&early_dir).starts_with(sysroot))
+        });
+        let compiled = if built.target.as_deref() == asked && same_std {
+            early_std
         } else {
-            read_std(built.target.as_deref(), built.rustc.as_deref())?
+            read_std(built.target.as_deref(), built.rustc.as_deref())?.0
         };
         let mut program = program::link(modules, compiled);
         program.classify(&|name| allow.allows(name));
@@ -231,11 +234,16 @@ fn compile(
     })
 }
 
-fn read_std(target: Option<&str>, rustc: Option<&Path>) -> Result<objects::ObjectCode, String> {
+/// The object code of the standard library, with the directory it is in.
+fn read_std(
+    target: Option<&str>,
+    rustc: Option<&Path>,
+) -> Result<(objects::ObjectCode, PathBuf), String> {
     use std::io::Read;
     let mut compiled = objects::ObjectCode::default();
     let mut data = Vec::new();
-    for rlib in build::std_rlibs(target, rustc)? {
+    let (dir, rlibs) = build::std_rlibs(target, rustc)?;
+    for rlib in rlibs {
         data.clear();
         File::open(&rlib)
             .and_then(|mut f| f.read_to_end(&mut data))
@@ -244,7 +252,7 @@ fn read_std(target: Option<&str>, rustc: Option<&Path>) -> Result<objects::Objec
             .add_archive(&data)
             .map_err(|e| format!("{}: {e}", rlib.display()))?;
     }
-    Ok(compiled)
+    Ok((compiled, dir))
 }
 
 /// Parses the IR files on every core. Each thread takes the largest file

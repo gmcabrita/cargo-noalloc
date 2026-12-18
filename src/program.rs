@@ -22,6 +22,9 @@ pub struct Program {
     pub frames: Vec<Vec<Frame>>,
     /// How many nodes linking made; nodes after them are roots' copies.
     linked: usize,
+    /// For each workspace function, by file and the line it starts on, the
+    /// functions its code was inlined into.
+    inlined_into: FxHashMap<(Arc<str>, u32), Vec<NodeId>>,
 }
 
 /// A location's source frames, innermost first: a run of one module's
@@ -341,7 +344,7 @@ impl Program {
         let line = root.line;
         let mut found = self.functions_at(file, |f| f == line);
         let own = |f: &Frame| f.function_line == line && &*f.file == file;
-        let copies = self.add_inlined_copies(&own, &found);
+        let copies = self.add_inlined_copies(file, line..=line, &own, &found);
         if root.is_async {
             // An `async fn`'s code is its state machine; the function of
             // its name only builds one. Without the state machine there is
@@ -356,7 +359,7 @@ impl Program {
                     .filter(|&n| body.contains(&self.nodes[n].symbol)),
             );
             let in_body = |f: &Frame| &*f.file == file && body.contains(&f.function);
-            found.extend(self.add_inlined_copies(&in_body, &found));
+            found.extend(self.add_inlined_copies(file, line..=root.body, &in_body, &found));
         }
         found.extend(copies);
         found.sort_unstable();
@@ -386,13 +389,16 @@ impl Program {
     fn async_body(&self, file: &str, root: &Root) -> FxHashSet<Arc<str>> {
         let in_signature = |line: u32, f: &str| root.line <= line && line <= root.body && f == file;
         let mut candidates: FxHashSet<&Arc<str>> = FxHashSet::default();
-        candidates.extend(
-            self.frames
-                .iter()
-                .flatten()
-                .filter(|f| in_signature(f.function_line, &f.file))
-                .map(|f| &f.function),
-        );
+        for host in self.hosts(file, root.line..=root.body) {
+            for &loc in &self.nodes[host].locations {
+                candidates.extend(
+                    self.frames(loc)
+                        .iter()
+                        .filter(|f| in_signature(f.function_line, &f.file))
+                        .map(|f| &f.function),
+                );
+            }
+        }
         candidates.extend(
             self.nodes[..self.linked]
                 .iter()
@@ -423,8 +429,12 @@ impl Program {
     /// functions from the function whose frames `starts_here` picks, up to
     /// that frame. None when there is no such code. `instances` are the
     /// function's own compiled copies, whose code is checked as it is.
+    /// `lines` are the lines of `file` where the functions `starts_here`
+    /// picks can start.
     fn add_inlined_copies(
         &mut self,
+        file: &str,
+        lines: std::ops::RangeInclusive<u32>,
         starts_here: &dyn Fn(&Frame) -> bool,
         instances: &[NodeId],
     ) -> Option<NodeId> {
@@ -442,10 +452,11 @@ impl Program {
         let mut first: Option<Frame> = None;
         // The functions linked, not the copies made for earlier roots, which
         // would copy their copies.
-        for (n, node) in self.nodes[..self.linked].iter().enumerate() {
+        for n in self.hosts(file, lines) {
             if instances.contains(&n) {
                 continue;
             }
+            let node = &self.nodes[n];
             for &loc in &node.locations {
                 let frames = self.frames(loc);
                 if let Some(k) = frames.iter().position(starts_here) {
@@ -479,6 +490,45 @@ impl Program {
         node.sites = sites;
         node.locations = locations;
         Some(id)
+    }
+
+    /// Indexes where the code of each function in a workspace file was
+    /// inlined, for finding roots' copies without reading every frame of
+    /// the program for each root.
+    pub fn index_inlined(&mut self, local_files: &FxHashSet<Arc<str>>) {
+        let mut index: FxHashMap<(Arc<str>, u32), Vec<NodeId>> = FxHashMap::default();
+        // A module shares one string per file, so a frame's file is told
+        // local by its pointer, without hashing the string.
+        let mut local: FxHashMap<*const u8, bool> = FxHashMap::default();
+        for (n, node) in self.nodes[..self.linked].iter().enumerate() {
+            for &loc in &node.locations {
+                for f in self.frames(loc) {
+                    let is_local = *local
+                        .entry(f.file.as_ptr())
+                        .or_insert_with(|| local_files.contains(&f.file));
+                    if is_local {
+                        let hosts = index.entry((f.file.clone(), f.function_line)).or_default();
+                        if hosts.last() != Some(&n) {
+                            hosts.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        self.inlined_into = index;
+    }
+
+    /// The functions that code of a function of `file` starting on one of
+    /// `lines` was inlined into, in order.
+    fn hosts(&self, file: &str, lines: std::ops::RangeInclusive<u32>) -> Vec<NodeId> {
+        let mut hosts: Vec<NodeId> = lines
+            .filter_map(|l| self.inlined_into.get(&(Arc::from(file), l)))
+            .flatten()
+            .copied()
+            .collect();
+        hosts.sort_unstable();
+        hosts.dedup();
+        hosts
     }
 
     /// Finds which sites of a root's copy inlined into `host` only lead to
@@ -787,6 +837,7 @@ mod tests {
             body: 5,
             is_async: false,
         };
+        p.index_inlined(&[Arc::from("/ws/lib.rs")].into_iter().collect());
         let found = p.root_at("/ws/lib.rs", &root).unwrap();
         assert!(p.nodes[found[0]].sites.is_empty());
         assert_eq!(p.nodes[found[0]].locations.len(), 1);
@@ -807,6 +858,7 @@ mod tests {
             body: 4,
             is_async: true,
         };
+        p.index_inlined(&[Arc::from("/ws/lib.rs")].into_iter().collect());
         let found = p.root_at("/ws/lib.rs", &root).unwrap();
         let names: Vec<String> = found
             .iter()
@@ -902,6 +954,7 @@ mod tests {
             body: line,
             is_async: false,
         };
+        p.index_inlined(&[Arc::from("/ws/lib.rs")].into_iter().collect());
         let roots = p.root_at("/ws/lib.rs", &directive(5)).unwrap();
         assert_eq!(roots.len(), 1);
         let root = &p.nodes[roots[0]];

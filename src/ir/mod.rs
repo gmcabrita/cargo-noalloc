@@ -8,6 +8,7 @@
 mod lex;
 mod metadata;
 
+use std::num::NonZero;
 use std::sync::Arc;
 
 use crate::cfg::{self, Cfg, Ending, Gate};
@@ -101,16 +102,91 @@ pub struct Subprogram {
     pub function: Arc<str>,
 }
 
+/// Text longer than this is read in parts, one per thread.
+const PART_BYTES_MIN: usize = 4 << 20;
+
+/// A parse error, with the line it is on, counted from the start of the
+/// text read.
+type LineError = (usize, String);
+
 pub fn parse(text: &str) -> Result<Module, String> {
-    let mut p = Parser {
-        meta: Metadata::default(),
-        names: Vec::new(),
-        ids: FxHashMap::default(),
-        body: Body::default(),
-        pending: Vec::new(),
-        sites: Vec::new(),
-        pending_locations: Vec::new(),
+    let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
+    parse_in_parts(text, (text.len() / PART_BYTES_MIN).clamp(1, threads))
+}
+
+/// Reads a module in up to `parts` parts, one per thread.
+fn parse_in_parts(text: &str, parts: usize) -> Result<Module, String> {
+    let parts = split(text, parts);
+    let read: Vec<Result<(Parser, Vec<Global>), LineError>> = if parts.len() == 1 {
+        vec![scan(text, text.len())]
+    } else {
+        std::thread::scope(|s| {
+            let workers: Vec<_> = parts
+                .iter()
+                .map(|&(_, part)| s.spawn(move || scan(part, text.len())))
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| {
+                    w.join()
+                        .unwrap_or_else(|_| Err((0, "a thread reading IR panicked".into())))
+                })
+                .collect()
+        })
     };
+    let mut merged: Option<(Parser, Vec<Global>)> = None;
+    for ((start, _), part) in parts.iter().zip(read) {
+        // Lines are counted only for an error, which is rare.
+        let (p, globals) = part.map_err(|(line, e)| {
+            let before = text[..*start].bytes().filter(|&b| b == b'\n').count();
+            format!("line {}: {e}", before + line)
+        })?;
+        match &mut merged {
+            None => merged = Some((p, globals)),
+            Some((into, all)) => into.absorb(p, globals, all),
+        }
+    }
+    let (p, globals) = merged.unwrap_or_else(|| (Parser::new(), Vec::new()));
+    Ok(p.finish(globals))
+}
+
+/// Splits text into up to `parts` parts of about the same length, each
+/// starting at a line that starts a function or a metadata node: neither
+/// can be inside a function's body. Each part with where it starts.
+fn split(text: &str, parts: usize) -> Vec<(usize, &str)> {
+    let mut starts = vec![0];
+    for k in 1..parts {
+        let from = (text.len() * k / parts).max(starts[starts.len() - 1]);
+        let mut at = from;
+        let boundary = loop {
+            // Bytes, since `from` can fall inside a character; the byte
+            // after a newline cannot.
+            let Some(newline) = text.as_bytes()[at..].iter().position(|&b| b == b'\n') else {
+                break None;
+            };
+            at += newline + 1;
+            let line = &text[at..];
+            if line.starts_with("define ") || line.starts_with('!') {
+                break Some(at);
+            }
+        };
+        match boundary {
+            Some(b) if starts.last() != Some(&b) => starts.push(b),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    let ends = starts.iter().skip(1).copied().chain([text.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(&a, b)| (a, &text[a..b]))
+        .collect()
+}
+
+/// Reads a part of a module's text, each metadata id at most `ids_max`.
+fn scan(text: &str, ids_max: usize) -> Result<(Parser<'_>, Vec<Global>), LineError> {
+    let mut p = Parser::new();
     let mut globals = Vec::new();
     // One pass over the text. Metadata comes after the code that refers
     // to it, so frames are resolved at the end.
@@ -118,16 +194,14 @@ pub fn parse(text: &str) -> Result<Module, String> {
     while let Some((i, line)) = lines.next() {
         if line.starts_with('!') {
             // Each node takes a line, so no id exceeds the text's length.
-            p.meta
-                .add(line, text.len())
-                .map_err(|e| format!("line {}: {e}", i + 1))?;
+            p.meta.add(line, ids_max).map_err(|e| (i + 1, e))?;
         } else if line.starts_with("define ") {
             p.function(i + 1, line, &mut lines)?;
         } else if line.starts_with('@') {
             globals.extend(p.global(line));
         }
     }
-    Ok(p.finish(globals))
+    Ok((p, globals))
 }
 
 type Lines<'a> = std::iter::Peekable<std::iter::Enumerate<std::str::Lines<'a>>>;
@@ -187,6 +261,68 @@ struct Block<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn new() -> Parser<'a> {
+        Parser {
+            meta: Metadata::default(),
+            names: Vec::new(),
+            ids: FxHashMap::default(),
+            body: Body::default(),
+            pending: Vec::new(),
+            sites: Vec::new(),
+            pending_locations: Vec::new(),
+        }
+    }
+
+    /// Takes in what another part of the module's text read: its names
+    /// numbered as this one's, its functions, globals, and metadata.
+    fn absorb(&mut self, other: Parser<'a>, globals: Vec<Global>, all: &mut Vec<Global>) {
+        // In the order the other part first met each name, which is the
+        // order reading the whole text in one part would number them.
+        let mut in_order = vec![""; other.names.len()];
+        for (&name, &sym) in &other.ids {
+            in_order[sym as usize] = name;
+        }
+        let mut renumber = vec![0; other.names.len()];
+        for (sym, name) in in_order.into_iter().enumerate() {
+            let shared = &other.names[sym];
+            renumber[sym] = match self.ids.get(name) {
+                Some(&id) => id,
+                None => {
+                    let id = Sym::try_from(self.names.len()).unwrap_or(Sym::MAX);
+                    self.names.push(shared.clone());
+                    self.ids.insert(name, id);
+                    id
+                }
+            };
+        }
+        let renumbered = |sym: Sym| renumber[sym as usize];
+        let target = |t: Target| match t {
+            Target::Call(sym) => Target::Call(renumbered(sym)),
+            Target::Ref(sym) => Target::Ref(renumbered(sym)),
+            Target::Indirect => Target::Indirect,
+        };
+        let (sites, locations) = (self.sites.len(), self.pending_locations.len());
+        self.sites.extend(other.sites.into_iter().map(|s| RawSite {
+            target: target(s.target),
+            ..s
+        }));
+        self.pending_locations.extend(other.pending_locations);
+        self.pending
+            .extend(other.pending.into_iter().map(|f| Pending {
+                name: renumbered(f.name),
+                sites: f.sites.start + sites..f.sites.end + sites,
+                locations: f.locations.start + locations..f.locations.end + locations,
+                cfg: f.cfg.map(renumbered),
+                ..f
+            }));
+        all.extend(globals.into_iter().map(|g| Global {
+            name: renumbered(g.name),
+            refs: g.refs.into_iter().map(renumbered).collect(),
+            ..g
+        }));
+        self.meta.absorb(other.meta);
+    }
+
     fn sym(&mut self, name: &'a str) -> Sym {
         if let Some(&id) = self.ids.get(name) {
             return id;
@@ -206,15 +342,19 @@ impl<'a> Parser<'a> {
         line_number: usize,
         header: &'a str,
         lines: &mut Lines<'a>,
-    ) -> Result<(), String> {
+    ) -> Result<(), LineError> {
         let name = first_global_name(header)
-            .ok_or_else(|| format!("line {line_number}: a define without a name"))?;
+            .ok_or_else(|| (line_number, "a define without a name".to_string()))?;
         let before_name = &header[..header.find('@').unwrap_or(0)];
         self.body.clear();
         let sites_start = self.sites.len();
         let mut inst = std::mem::take(&mut self.body.inst);
         let mut closed = false;
-        while let Some((_, line)) = lines.next() {
+        // A function or a metadata node cannot start inside a body, which
+        // reading in parts relies on: one there means this body never ends.
+        while let Some((_, line)) =
+            lines.next_if(|(_, l)| !l.starts_with("define ") && !l.starts_with('!'))
+        {
             if line.starts_with('}') {
                 closed = true;
                 break;
@@ -237,7 +377,7 @@ impl<'a> Parser<'a> {
         }
         self.body.inst = inst;
         if !closed {
-            return Err(format!("line {line_number}: @{name} has no closing `}}`"));
+            return Err((line_number, format!("@{name} has no closing `}}`")));
         }
 
         let locations_start = self.pending_locations.len();
@@ -765,6 +905,30 @@ attributes #9 = { cold noreturn nounwind }
     }
 
     #[test]
+    fn reading_in_parts_reads_the_same_module() {
+        let whole = format!("{SAMPLE}\n{SAMPLE}").replace("@root(", "@root2(");
+        let one = format!("{:?}", parse_in_parts(&whole, 1).unwrap());
+        for parts in 2..6 {
+            assert_eq!(
+                format!("{:?}", parse_in_parts(&whole, parts).unwrap()),
+                one,
+                "{parts} parts"
+            );
+        }
+        assert!(split(&whole, 4).len() > 1, "the sample splits");
+    }
+
+    #[test]
+    fn an_error_in_a_later_part_names_its_line_in_the_whole_text() {
+        let text = format!("{SAMPLE}define void @broken() {{\nstart:\n");
+        let line = SAMPLE.lines().count() + 1;
+        for parts in [1, 4] {
+            let e = parse_in_parts(&text, parts).unwrap_err();
+            assert!(e.starts_with(&format!("line {line}:")), "{parts}: {e}");
+        }
+    }
+
+    #[test]
     fn rejects_a_function_without_an_end() {
         assert!(parse("define void @f() {\nstart:\n  ret void\n").is_err());
     }
@@ -788,6 +952,16 @@ attributes #9 = { cold noreturn nounwind }
 
     proptest::proptest! {
         #[test]
+        fn reading_in_parts_never_changes_the_module(
+            lines in proptest::collection::vec(ir_line(), 0..60),
+            parts in 2usize..6,
+        ) {
+            let text = lines.join("\n");
+            let whole = parse_in_parts(&text, 1).map(|m| format!("{m:?}"));
+            let split = parse_in_parts(&text, parts).map(|m| format!("{m:?}"));
+            proptest::prop_assert_eq!(split, whole);
+        }
+
         fn parsing_any_text_never_panics(lines in proptest::collection::vec(ir_line(), 0..40)) {
             let _parsed = parse(&lines.join("\n"));
         }

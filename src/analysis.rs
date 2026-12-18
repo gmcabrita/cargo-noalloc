@@ -537,6 +537,7 @@ start:
             body: 1,
             is_async: false,
         };
+        program.index_inlined(&[file.clone()].into_iter().collect());
         let roots = program.root_at(&file, &root).unwrap_or_default();
         assert!(!roots.is_empty(), "no root in the test IR");
         let exempt: FxHashSet<Line> = exempt.iter().map(|&l| (file.clone(), l)).collect();

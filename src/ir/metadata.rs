@@ -76,6 +76,20 @@ impl<'a> Metadata<'a> {
         Ok(())
     }
 
+    /// Takes in the nodes another part of the module's text read, before
+    /// anything is resolved.
+    pub fn absorb(&mut self, other: Metadata<'a>) {
+        debug_assert!(self.frames.is_empty() && other.frames.is_empty());
+        if self.nodes.len() < other.nodes.len() {
+            self.nodes.resize_with(other.nodes.len(), || None);
+        }
+        for (at, node) in other.nodes.into_iter().enumerate() {
+            if node.is_some() {
+                self.nodes[at] = node;
+            }
+        }
+    }
+
     fn node(&self, id: u32) -> Option<&Node<'a>> {
         self.nodes.get(id as usize)?.as_ref()
     }
