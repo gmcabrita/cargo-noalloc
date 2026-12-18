@@ -1,0 +1,71 @@
+id: minus-one-sentinel
+valid:
+  - |
+    fn id(v: Option<i64>) -> i64 { v.unwrap_or(0) }
+  - |
+    fn step(n: i64) -> i64 { let delta = -1; n + delta }
+  - |
+    fn prev(n: i64) -> i64 { n - 1 }
+  - |
+    fn sign(n: i64) -> &'static str { match n { -1 => "negative", _ => "other" } }
+  - |
+    fn due(ms: f64) -> Option<f64> { (ms >= 0.0).then_some(ms) }
+  - |
+    fn offset(v: Option<i64>) -> i64 { v.map_or_else(|| 0, |n| n - 1) }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn length(v: Option<i64>) -> i64 { v.unwrap_or(-1) }
+    }
+  - |
+    async fn recv() {
+        tokio::select! { v = rx.recv() => { let n = v.unwrap_or(0); } }
+    }
+  - |
+    fn fill() -> Vec<i16> { vec![-1; 4] }
+  - |
+    async fn recv() -> i64 { tokio::select! { v = rx.recv() => -12, _ = stop() => v.unwrap_or(-100), } }
+  - |
+    async fn recv() -> i64 { tokio::select! { v = rx.recv() => -1 + 2, _ = stop() => 0, } }
+  - |
+    fn sign(v: Option<i64>) -> i64 { tokio::select! { x = rx.recv() => match x { Some(-1) => 0, _ => 1 }, } }
+  - |
+    async fn recv() { tokio::select! { v = rx.recv() => { let d = -1; tracing::info!("unwrap_or(-1)"); } } }
+  - |
+    #[cfg(test)]
+    mod tests {
+        async fn recv() { tokio::select! { v = rx.recv() => { let n = v.unwrap_or(-1); } } }
+    }
+invalid:
+  - |
+    fn length(v: Option<i64>) -> i64 { v.unwrap_or(-1) }
+  - |
+    fn due(v: Result<f64, E>) -> f64 { v.unwrap_or(-1.0) }
+  - |
+    fn due(f: Option<F>) -> f64 { match f { Some(f) => call(f), None => -1.0 } }
+  - |
+    fn find(items: &[u8]) -> i32 { if items.is_empty() { return -1; } 0 }
+  - |
+    fn len(v: Option<usize>) -> i64 { v.map_or(-1, |n| n as i64) }
+  - |
+    fn len(v: Option<i32>) -> i32 { v.unwrap_or(-1_i32) }
+  - |
+    fn len(v: Option<usize>) -> i64 { v.map_or_else(|| -1, |n| n as i64) }
+  - |
+    fn due(v: Result<f64, E>) -> f64 { v.unwrap_or_else(|_| -1.0) }
+  - |
+    async fn recv() {
+        tokio::select! { v = rx.recv() => { let n = v.unwrap_or(-1); } }
+    }
+  - |
+    async fn recv() -> i64 { tokio::select! { v = rx.recv() => v.map_or(-1, |n| n), _ = stop() => 0, } }
+  - |
+    async fn recv() -> i64 { tokio::select! { v = rx.recv() => 0, _ = stop() => -1, } }
+  - |
+    async fn recv() -> i64 { tokio::select! { v = rx.recv() => -1_i32, } }
+  - |
+    async fn recv() { tokio::select! { v = rx.recv() => { let d = v.unwrap_or_else(|_| -1.0); } } }
+  - |
+    async fn recv() { tokio::select! { v = rx.recv() => { let n = v.map_or_else(|| -1, |n| n); } } }
+  - |
+    async fn recv() -> i64 { tokio::select! { v = rx.recv() => { if v.is_none() { return -1; } 0 } } }

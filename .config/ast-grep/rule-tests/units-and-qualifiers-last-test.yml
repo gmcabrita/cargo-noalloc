@@ -1,0 +1,43 @@
+id: units-and-qualifiers-last
+valid:
+  - |
+    const DEADLINE_MS_MAX: u64 = 3_000;
+  - |
+    const CHARS_MIN: usize = 1;
+  - |
+    fn pages_max(cfg: &Config) -> usize { cfg.pages_max }
+  - |
+    struct Config { waiting_max: usize, page_wait_secs: u64 }
+  - |
+    fn sleep_for(timeout_ms: u64, next_due_ms: f64) {}
+  - |
+    fn bounds() { let max = 1; let min = 0; let maximum_seen = 2; }
+  - |
+    fn token_bytes_into(token: &str, out: &mut Vec<u8>) {}
+  - |
+    fn use_external() { let top = items.iter().max_by_key(|i| i.len()); }
+invalid:
+  - |
+    fn open() { let max_pages = 16; }
+  - |
+    const REFILL_BACKOFF_MAX_MS: u64 = 3_000;
+  - |
+    const MAX_CHALLENGE_STEPS: usize = 10;
+  - |
+    struct Config { max_waiting: usize }
+  - |
+    fn min_ttl() -> Duration { TTL }
+  - |
+    fn ttl(max_age: Duration) -> Duration { max_age }
+  - |
+    fn open() { let ms_timeout = 5; }
+  - |
+    fn open() { let f = |max_len: usize| max_len; }
+  - |
+    fn open() { let f = |max_len| max_len; }
+  - |
+    fn open() { let timeout_ms_default = 5; }
+  - |
+    fn open() { let (workers, max_pages) = (4, 16); }
+  - |
+    static V3_POOL_MAX_DOCS: usize = 4;

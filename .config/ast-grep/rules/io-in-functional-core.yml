@@ -1,0 +1,47 @@
+id: io-in-functional-core
+language: Rust
+severity: error
+message: >-
+  The functional core takes data and returns data: read files, the
+  environment, processes, and the terminal in `build`, `wrapper`, `paths`,
+  `report`, or `lib.rs`, and pass the result in.
+note: >-
+  AGENTS.md, "Keep the functional core pure". The rule sees paths that start
+  at `std::fs`, `std::env`, `std::process`, `std::net`, or the standard
+  streams, `use` items that import them, and the print macros. Code that only
+  compiles for tests may do IO.
+files:
+  - src/ir/**
+  - src/cfg.rs
+  - src/objects.rs
+  - src/program.rs
+  - src/analysis.rs
+  - src/directives.rs
+  - src/allowlist.rs
+  - src/baseline.rs
+  - src/cli.rs
+  - src/names.rs
+  - src/hash.rs
+utils:
+  io-path:
+    regex: '^(::)?(std::)?((fs|env|process|net)::|io::(stdin|stdout|stderr)$)'
+rule:
+  any:
+    - any:
+        - kind: scoped_identifier
+        - kind: scoped_type_identifier
+      matches: io-path
+      not:
+        inside:
+          stopBy: neighbor
+          any:
+            - kind: scoped_identifier
+            - kind: scoped_type_identifier
+    - kind: use_declaration
+      regex: '\bstd::(\{[^}]*\b)?(fs|env|process|net)\b|\bio::(\{[^}]*\b)?(stdin|stdout|stderr)\b'
+    - kind: macro_invocation
+      has:
+        field: macro
+        regex: '^(std::)?(print|println|eprint|eprintln|dbg)$'
+  not:
+    matches: in-test-code

@@ -1,0 +1,79 @@
+id: no-runtime-assert
+valid:
+  - |
+    const _: () = assert!(LIMIT_MAX < BUDGET);
+  - |
+    fn check() { const { assert!(ONE < TWO) }; }
+  - |
+    fn check(n: usize) { debug_assert!(n < 8); debug_assert_eq!(n, 1); }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn helper() { assert!(true); }
+    }
+  - |
+    #[test]
+    fn passes() { assert_eq!(1, 1); }
+  - |
+    #[cfg(test)]
+    // Shared by the scenario tests.
+    #[expect(clippy::too_many_lines, reason = "reads top to bottom")]
+    fn scenario() { assert_ne!(1, 2); }
+  - |
+    #[tokio::test(
+        flavor = "multi_thread",
+        worker_threads = 2,
+    )]
+    async fn runs() { assert!(true); }
+  - |
+    //! A module compiled only for tests.
+    #![cfg(test)]
+    fn helper() { assert!(true); }
+  - |
+    async fn recv() {
+        tokio::select! { v = rx.recv() => { debug_assert!(v.is_some()); } }
+    }
+  - |
+    fn check(n: usize) { debug_assert!(n < 8, "assert!(n < 8) failed"); }
+  - |
+    async fn recv() {
+        tokio::select! {
+            // was: assert!(v.is_some())
+            v = rx.recv() => { tracing::info!("assert!(ok)"); }
+        }
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        async fn recv() { tokio::select! { v = rx.recv() => { assert!(v.is_some()); } } }
+    }
+invalid:
+  - |
+    fn check(n: usize) { assert!(n < 8); }
+  - |
+    fn check(n: usize) { std::assert_eq!(n, 1); }
+  - |
+    fn check(n: usize) { core::assert_ne!(n, 1); }
+  - |
+    #[cfg(not(test))]
+    fn check(n: usize) { assert!(n < 8); }
+  - |
+    mod inner {
+        fn check(n: usize) { assert!(n < 8); }
+    }
+  - |
+    const CHECK: fn(bool) = |ok| assert!(ok);
+  - |
+    #[cfg(test)]
+    fn helper() { debug_assert!(true); }
+    fn prod(n: usize) { assert!(n < 8); }
+  - |
+    async fn recv() {
+        tokio::select! { v = rx.recv() => { assert!(v.is_some()); } }
+    }
+  - |
+    async fn recv() {
+        tokio::select! { v = rx.recv() => { std::assert_eq!(v, None); } }
+    }
+  - |
+    async fn recv() { tokio::select! { v = rx.recv() => { core::assert_ne!(v, None); } } }

@@ -1,0 +1,32 @@
+id: units-and-qualifiers-last
+language: Rust
+severity: error
+message: >-
+  Put units and qualifiers last in names: `PATH_STEPS_MAX` and
+  `timeout_ms_max`, not `MAX_PATH_STEPS` or `timeout_max_ms`.
+note: >-
+  Related names then sort together, and the qualifier reads as the last word.
+  `min` here means minimum; write durations as `Duration` instead of a
+  `_min` (minutes) suffix.
+utils:
+  declared-name:
+    any:
+      - kind: identifier
+        any:
+          - inside: {stopBy: neighbor, kind: let_declaration, field: pattern}
+          - inside: {stopBy: neighbor, kind: parameter, field: pattern}
+          - inside: {stopBy: neighbor, kind: function_item, field: name}
+          - inside: {stopBy: neighbor, kind: const_item, field: name}
+          - inside: {stopBy: neighbor, kind: static_item, field: name}
+          - inside: {stopBy: neighbor, kind: closure_parameters}
+          - inside: {stopBy: neighbor, kind: tuple_pattern}
+      - kind: field_identifier
+        inside: {stopBy: neighbor, kind: field_declaration, field: name}
+rule:
+  matches: declared-name
+  any:
+    - regex: '(?i)(^|_)(max|min)_'
+    - all:
+        - regex: '(?i)(^|_)(ns|us|ms|secs)_'
+        - not:
+            regex: '(?i)(^|_)(ns|us|ms|secs)_(max|min)$'

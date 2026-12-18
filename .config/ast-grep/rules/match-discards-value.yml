@@ -1,0 +1,55 @@
+id: match-discards-value
+language: Rust
+severity: error
+message: >-
+  Every branch here is empty, so the value, often an error, is dropped
+  without a trace. Handle it, or discard it with `let _ =` under an
+  `#[expect(clippy::let_underscore_must_use, reason = "...")]`.
+note: >-
+  AGENTS.md, "Never pass silently" and the `#[expect]` policy: an empty
+  `match` or `if let` hides the discard from both. A block that holds only
+  comments counts as empty.
+utils:
+  empty-body:
+    any:
+      - kind: unit_expression
+      - kind: block
+        # `has` also visits the brace tokens, so look for any other text.
+        not:
+          has:
+            regex: '[^{}\s]'
+            not:
+              any:
+                - kind: line_comment
+                - kind: block_comment
+rule:
+  any:
+    - kind: match_expression
+      has:
+        field: body
+        kind: match_block
+        all:
+          - has:
+              kind: match_arm
+          - not:
+              has:
+                kind: match_arm
+                not:
+                  has:
+                    field: value
+                    matches: empty-body
+    - kind: if_expression
+      all:
+        - has:
+            field: condition
+            kind: let_condition
+        - has:
+            field: consequence
+            matches: empty-body
+      not:
+        has:
+          field: alternative
+          kind: else_clause
+          not:
+            has:
+              matches: empty-body

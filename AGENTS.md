@@ -13,6 +13,9 @@ Clippy enforces most rules: see the `[lints]` table in `Cargo.toml` and
 `clippy.toml`. ast-grep enforces a few more, in `.config/ast-grep/rules`,
 each with tests in `.config/ast-grep/rule-tests`. Do not silence a lint with `#[allow]`; use
 `#[expect(lint, reason = "...")]` and state why the rule does not apply.
+To suppress an ast-grep finding, put `// ast-grep-ignore: <rule-id>` on the
+line before it, under a comment that says why. Rules that skip test code
+recognize it with `.config/ast-grep/utils/in-test-code.yml`.
 
 These rules need judgment, so no lint checks them.
 

@@ -1,0 +1,39 @@
+id: no-runtime-assert
+language: Rust
+severity: error
+message: >-
+  Use `debug_assert!` in production code; release builds carry no runtime
+  assertions.
+note: >-
+  AGENTS.md, "Assert invariants with `debug_assert!`". An assertion
+  evaluated at compile time, in a `const` item or a `const { ... }` block,
+  is allowed; one inside a closure or function there runs at run time.
+  Inside another macro's body, this rule matches the tokens `assert!`,
+  `assert_eq!` and `assert_ne!`.
+files:
+  - src/**
+rule:
+  any:
+    - kind: macro_invocation
+      has:
+        field: macro
+        regex: '^((std|core)::)?(assert|assert_eq|assert_ne)$'
+    - kind: identifier
+      regex: '^(assert|assert_eq|assert_ne)$'
+      inside:
+        stopBy: neighbor
+        kind: token_tree
+      precedes:
+        stopBy: neighbor
+        regex: '^!$'
+  not:
+    any:
+      - inside:
+          stopBy:
+            any:
+              - kind: closure_expression
+              - kind: function_item
+          any:
+            - kind: const_item
+            - kind: const_block
+      - matches: in-test-code

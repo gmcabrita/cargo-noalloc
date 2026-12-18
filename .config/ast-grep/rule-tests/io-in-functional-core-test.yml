@@ -1,0 +1,43 @@
+id: io-in-functional-core
+valid:
+  - |
+    fn parse(text: &str) -> usize { text.len() }
+  - |
+    const ABORT: &str = "std::process::abort";
+  - |
+    fn render(out: &mut String) { out.push_str("std::fs::read"); }
+  - |
+    use std::fmt::Write;
+  - |
+    fn threads() -> usize { std::thread::available_parallelism().map_or(1, NonZero::get) }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn fixture() -> String { std::fs::read_to_string("x.ll").unwrap() }
+    }
+  - |
+    #[test]
+    fn prints() { eprintln!("{}", std::env::var("X").is_ok()); }
+invalid:
+  - |
+    fn load(path: &Path) -> String { std::fs::read_to_string(path).unwrap_or_default() }
+  - |
+    fn load(path: &Path) -> Vec<u8> { fs::read(path).unwrap_or_default() }
+  - |
+    fn open(path: &Path) -> std::fs::File { todo!() }
+  - |
+    use std::fs;
+  - |
+    use std::{fs::File, io};
+  - |
+    fn rustc() -> Option<OsString> { std::env::var_os("RUSTC") }
+  - |
+    fn run() { std::process::Command::new("cargo"); }
+  - |
+    use std::io::{self, stderr};
+  - |
+    fn out() { let s = std::io::stdout(); }
+  - |
+    fn warn(n: usize) { eprintln!("{n} names"); }
+  - |
+    fn show(n: usize) -> usize { dbg!(n) }

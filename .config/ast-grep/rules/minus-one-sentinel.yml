@@ -1,0 +1,86 @@
+id: minus-one-sentinel
+language: Rust
+severity: error
+message: >-
+  Represent a missing value with `Option`, not a `-1` sentinel.
+note: >-
+  AGENTS.md, "Prefer a type that cannot hold the invalid state". Inside a
+  macro body, this rule matches the same forms token by token.
+files:
+  - src/**
+utils:
+  literal-one:
+    any:
+      - kind: integer_literal
+      - kind: float_literal
+    regex: '^1(\.0*)?(_?(i8|i16|i32|i64|i128|isize|f32|f64))?$'
+rule:
+  any:
+    - matches: literal-one
+      inside:
+        stopBy: neighbor
+        kind: token_tree
+      precedes:
+        stopBy: neighbor
+        regex: '^[,;)}]$'
+      follows:
+        stopBy: neighbor
+        regex: '^-$'
+        any:
+          - follows:
+              stopBy: neighbor
+              regex: '^(=>|return)$'
+          - follows:
+              stopBy: neighbor
+              regex: '^\($'
+            inside:
+              stopBy: neighbor
+              kind: token_tree
+              follows:
+                stopBy: neighbor
+                kind: identifier
+                regex: '^(unwrap_or|map_or)$'
+          - follows:
+              stopBy: neighbor
+              regex: '^\|\|?$'
+            inside:
+              stopBy: neighbor
+              kind: token_tree
+              follows:
+                stopBy: neighbor
+                kind: identifier
+                regex: '^(unwrap_or_else|map_or_else)$'
+    - kind: unary_expression
+      regex: '^-\s*1(\.0*)?(_?(i8|i16|i32|i64|i128|isize|f32|f64))?$'
+      any:
+        - inside:
+            stopBy: neighbor
+            kind: arguments
+            inside:
+              stopBy: neighbor
+              kind: call_expression
+              has:
+                field: function
+                regex: '\.(unwrap_or|map_or)$'
+        - inside:
+            stopBy: neighbor
+            kind: closure_expression
+            field: body
+            inside:
+              stopBy: neighbor
+              kind: arguments
+              inside:
+                stopBy: neighbor
+                kind: call_expression
+                has:
+                  field: function
+                  regex: '\.(unwrap_or_else|map_or_else)$'
+        - inside:
+            stopBy: neighbor
+            kind: match_arm
+            field: value
+        - inside:
+            stopBy: neighbor
+            kind: return_expression
+  not:
+    matches: in-test-code

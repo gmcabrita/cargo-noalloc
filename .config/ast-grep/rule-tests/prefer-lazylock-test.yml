@@ -1,0 +1,18 @@
+id: prefer-lazylock
+valid:
+  - |
+    static TABLE: LazyLock<Table> = LazyLock::new(Table::load);
+  - |
+    struct Cache { value: OnceLock<String> }
+  - |
+    fn cache() { let cell: OnceLock<u8> = OnceLock::new(); }
+invalid:
+  - |
+    static TABLE: OnceLock<Table> = OnceLock::new();
+  - |
+    fn table() -> &'static Table {
+        static TABLE: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+        TABLE.get_or_init(Table::load)
+    }
+  - |
+    static NAMES: sync::OnceLock<(&'static str, &'static str)> = sync::OnceLock::new();

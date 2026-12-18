@@ -1,0 +1,15 @@
+id: prefer-lazylock
+language: Rust
+severity: error
+message: >-
+  Use `LazyLock` for a static whose initializer is known where it is
+  declared, so the initializer lives with the static.
+note: >-
+  Keep `OnceLock` only when the value depends on run-time input, such as an
+  argument to `get_or_init` or a value stored with `set`, and suppress this
+  rule there with the reason.
+rule:
+  kind: static_item
+  has:
+    field: type
+    regex: '^((std::)?sync::)?OnceLock\s*<'

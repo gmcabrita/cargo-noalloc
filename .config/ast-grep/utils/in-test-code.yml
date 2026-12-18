@@ -1,0 +1,21 @@
+# Code that only compiles for tests: a file that starts with `#![cfg(test)]`,
+# an item under `#[cfg(test)]`, or a `#[test]` / `#[tokio::test]` function.
+id: in-test-code
+language: Rust
+rule:
+  inside:
+    stopBy: end
+    any:
+      - kind: source_file
+        has:
+          kind: inner_attribute_item
+          regex: '^#!\[cfg\(test\)\]$'
+      - follows:
+          kind: attribute_item
+          regex: '(?s)^#\[(cfg\(test\)|test|tokio::test(\(.*\))?)\]$'
+          stopBy:
+            not:
+              any:
+                - kind: attribute_item
+                - kind: line_comment
+                - kind: block_comment

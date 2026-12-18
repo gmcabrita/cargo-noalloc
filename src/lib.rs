@@ -148,8 +148,10 @@ fn check(args: &Args, out: &mut dyn Write, err: &mut dyn Write) -> Result<bool, 
     };
     let stale = report::print_exemptions(&outcome, &marked.comments, &locality, args.report, out)
         .map_err(report::write_failed)?;
-    // Freeing the program takes longer than the analysis, and `main`, the
-    // only way here, ends the process next.
+    #[expect(
+        clippy::mem_forget,
+        reason = "freeing the program takes longer than the analysis, and `main`, the only way here, ends the process next"
+    )]
     std::mem::forget(program);
     Ok(failed || stale)
 }

@@ -1,0 +1,48 @@
+id: match-discards-value
+valid:
+  - |
+    fn pump() -> JsResult { call().map_err(|e| prefixed("pump", e))?; Ok(()) }
+  - |
+    fn pump() {
+        #[expect(clippy::let_underscore_must_use, reason = "the caller stopped waiting")]
+        let _ = resp.send(result);
+    }
+  - |
+    fn pump() { match call() { Ok(n) => record(n), Err(_) => {} } }
+  - |
+    fn pump() { if let Ok(n) = call() { record(n); } }
+  - |
+    fn pump() { if let Err(_) = call() {} else { record(); } }
+  - |
+    fn pump(ready: bool) { if ready {} }
+  - |
+    fn absurd(x: std::convert::Infallible) -> usize { match x {} }
+invalid:
+  - |
+    fn pump() { match call() { Ok(_) | Err(_) => {} } }
+  - |
+    fn pump() {
+        match call() {
+            Ok(_) => {}
+            Err(_) => (),
+        }
+    }
+  - |
+    fn pump() { match call() { _ => {} } }
+  - |
+    fn pump() { if let Err(_) = call() {} }
+  - |
+    fn pump() {
+        match call() {
+            Ok(_) => {},
+            Err(_) => { /* ignored */ }
+        }
+    }
+  - |
+    fn pump() {
+        if let Err(_) = call() {
+            // ignored
+        }
+    }
+  - |
+    fn pump() { if let Err(_) = call() {} else {} }
