@@ -26,7 +26,7 @@ run = ["ast-grep test --skip-snapshot-tests", "ast-grep scan --error"]
 
 [tasks.lint-actions]
 description = "Lint the GitHub Actions workflows"
-run = "jactionlint"
+run = "arbitre"
 
 [tasks.ci]
 description = "Run every check CI runs"
