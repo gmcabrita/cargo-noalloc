@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+#MISE description="Release a new version: bump it, date the changelog, commit, tag, and push"
+#USAGE arg "[bump]" help="The part of the version to raise; asks when omitted" {
+#USAGE   choices "patch" "minor" "major"
+#USAGE }
+#
+# Pushing the tag starts .github/workflows/release.yml, which runs CI on the
+# tagged commit and then publishes to crates.io and creates the GitHub release.
+# The release commit goes straight to main, which the ruleset allows only for
+# its bypass actors.
+set -euo pipefail
+
+fail() {
+  echo "release: $*" >&2
+  exit 1
+}
+
+package_version() {
+  local pkgid
+  pkgid="$(cargo pkgid --offline)"
+  echo "${pkgid##*[#@]}"
+}
+
+unreleased_notes() {
+  awk '
+    $0 == "## Unreleased" { found = 1; next }
+    found && /^## / { exit }
+    found && NF { print }
+  ' CHANGELOG.md
+}
+
+next_version() {
+  local major minor patch
+  IFS=. read -r major minor patch <<<"$1"
+  case "$2" in
+  patch) echo "$major.$minor.$((patch + 1))" ;;
+  minor) echo "$major.$((minor + 1)).0" ;;
+  major) echo "$((major + 1)).0.0" ;;
+  esac
+}
+
+ask_bump() {
+  [[ -t 0 ]] || fail "no bump given and no terminal to ask on; run: mise run release <patch|minor|major>"
+  local choice
+  PS3="Which part of $1 to raise? "
+  select choice in patch minor major; do
+    if [[ -n "$choice" ]]; then
+      echo "$choice"
+      return
+    fi
+  done
+  fail "no bump chosen"
+}
+
+# Rewrites only the version line of [package], so dependency versions and
+# other tables stay as they are.
+set_package_version() {
+  local manifest
+  manifest="$(mktemp)"
+  awk -v from="version = \"$1\"" -v to="version = \"$2\"" '
+    /^\[/ { in_package = ($0 == "[package]") }
+    in_package && !done && $0 == from { $0 = to; done = 1 }
+    { print }
+  ' Cargo.toml >"$manifest"
+  mv "$manifest" Cargo.toml
+}
+
+date_unreleased_heading() {
+  local changelog
+  changelog="$(mktemp)"
+  awk -v heading="## $1 ($(date -u +%Y-%m-%d))" '
+    !done && $0 == "## Unreleased" { $0 = heading; done = 1 }
+    { print }
+  ' CHANGELOG.md >"$changelog"
+  mv "$changelog" CHANGELOG.md
+}
+
+[[ "$(git branch --show-current)" == main ]] || fail "not on main"
+[[ -z "$(git status --porcelain)" ]] || fail "the working tree has changes"
+git fetch --quiet --tags origin main
+[[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] ||
+  fail "main is not level with origin/main"
+
+current="$(package_version)"
+[[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+  fail "Cargo.toml has version $current; only X.Y.Z versions are supported"
+[[ -n "$(unreleased_notes)" ]] ||
+  fail "CHANGELOG.md has no entries under '## Unreleased'"
+
+bump="${usage_bump:-}"
+[[ -n "$bump" ]] || bump="$(ask_bump "$current")"
+next="$(next_version "$current" "$bump")"
+tag="v$next"
+[[ -z "$(git tag --list "$tag")" ]] || fail "tag $tag already exists"
+
+echo "Releasing $current -> $next with these notes:"
+echo
+unreleased_notes
+echo
+read -r -p "Continue? [y/N] " answer
+[[ "$answer" == [yY] ]] || fail "cancelled"
+
+mise run ci
+
+set_package_version "$current" "$next"
+cargo update --workspace --offline
+date_unreleased_heading "$next"
+[[ "$(package_version)" == "$next" ]] ||
+  fail "Cargo.toml still has version $(package_version) after the bump"
+[[ "$(git diff --name-only | tr '\n' ' ')" == "CHANGELOG.md Cargo.lock Cargo.toml " ]] ||
+  fail "the bump changed other files than CHANGELOG.md, Cargo.lock, and Cargo.toml: $(git diff --name-only | tr '\n' ' ')"
+
+# --allow-dirty packages the bump before it is committed, so a failure
+# here leaves no commit or tag to undo.
+cargo publish --dry-run --locked --allow-dirty
+
+git commit --quiet -m "Release $next" -- CHANGELOG.md Cargo.lock Cargo.toml
+git tag -a "$tag" -m "Release $next"
+git push --atomic origin main "$tag"
+
+echo "Pushed $tag. Follow the release at https://github.com/gmcabrita/cargo-noalloc/actions/workflows/release.yml"

@@ -7,6 +7,19 @@ the ast-grep rules in `.config/ast-grep`, the tests under nextest, a check on th
 `cargo package`. CI runs the tests on Linux (x86-64 and arm64), macOS, and
 Windows.
 
+## Releases
+
+A pull request that changes what users see adds its entry under
+`## Unreleased` at the top of `CHANGELOG.md`, and adds that heading when
+the last release took it.
+
+`mise run release [patch|minor|major]` releases from a clean `main` that
+matches `origin/main`. It dates the `## Unreleased` heading, bumps the
+version, runs `mise run ci`, then commits, tags `vX.Y.Z`, and pushes both.
+The tag starts `.github/workflows/release.yml`, which runs CI on the tagged
+commit, publishes to crates.io through trusted publishing, and creates the
+GitHub release from the changelog entry.
+
 ## Rules
 
 Clippy enforces most rules: see the `[lints]` table in `Cargo.toml` and
